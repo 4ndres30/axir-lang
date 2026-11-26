@@ -1,0 +1,14 @@
+(mod types @nostd
+  (intent "Core C-ABI financial & risk data records shared across engine modules")
+  (invariant "All structs are fixed-size value types with zero heap pointers")
+
+  (struct Position
+    (price f64)
+    (qty f64)
+    (volatility f64)
+    (active i32))
+
+  (struct RiskReport
+    (active_positions i64)
+    (total_exposure f64)
+    (max_position_risk f64)))

@@ -1,0 +1,20 @@
+(mod telemetry @nostd
+  (intent "Independent hardware sensor telemetry aggregator (unrelated to risk_kernel)")
+  (invariant "Never imported by risk_kernel; must be excluded by axir_slice on risk symbols")
+
+  (struct SensorSample
+    (temp_c f64)
+    (watts f64)
+    (core_id i32))
+
+  (export-fn peak_power_watts @par ((samples ref (buf SensorSample)) (n val i64)) f64
+    (intent "Find maximum power draw across hardware telemetry samples")
+    (var peak f64 0.0)
+    (reduce-max peak i 0 n (field samples i watts))
+    (ret peak))
+
+  (export-fn avg_temp_c @par ((samples ref (buf SensorSample)) (n val i64)) f64
+    (intent "Compute average core temperature in Celsius")
+    (var total f64 0.0)
+    (reduce-sum total i 0 n (field samples i temp_c))
+    (ret (if (> n 0) (/ total (f64 n)) 0.0))))

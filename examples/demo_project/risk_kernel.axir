@@ -1,0 +1,26 @@
+(mod risk_kernel @nostd
+  (use types)
+  (use math_core)
+  (intent "Parallel zero-copy portfolio risk evaluator exported to Python/C hosts")
+  (invariant "Must remain @nostd and execute in O(n) with zero allocations")
+
+  (export-fn evaluate_portfolio @par ((pos ref (buf Position)) (n val i64) (stress val f64)) RiskReport
+    (intent "Compute active count, total risk exposure, and peak position risk in parallel")
+    (invariant "Read-only over pos; never mutates caller memory")
+    (var active_cnt i64 0)
+    (reduce-sum active_cnt i 0 n
+      (if (== (field pos i active) (i32 1)) 1 0))
+
+    (var total_exp f64 0.0)
+    (reduce-sum total_exp i 0 n
+      (if (== (field pos i active) (i32 1))
+        (call calc_risk (field pos i price) (field pos i qty) (field pos i volatility) stress)
+        0.0))
+
+    (var peak_risk f64 0.0)
+    (reduce-max peak_risk i 0 n
+      (if (== (field pos i active) (i32 1))
+        (call calc_risk (field pos i price) (field pos i qty) (field pos i volatility) stress)
+        0.0))
+
+    (ret (struct-init RiskReport active_cnt total_exp peak_risk))))

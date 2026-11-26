@@ -1,0 +1,33 @@
+(mod sim_soa_f32 @nostd
+  (intent "Hardware-adaptive 2D particle physics kernel using @soa f32 columns (50% less RAM & 2x SIMD lanes)")
+  (invariant "Zero heap allocations; 20 bytes per particle in contiguous cache-optimal columns")
+
+  (struct-soa ParticleSoA
+    (x f32)
+    (y f32)
+    (vx f32)
+    (vy f32)
+    (mass f32))
+
+  (export-fn step_soa @par ((p mut (buf ParticleSoA)) (n val i64) (steps val i64) (dt val f32)) f64
+    (let damp f32 (f32 0.999))
+    (let kspring f32 (f32 -0.05))
+    (let grav f32 (f32 9.81))
+    (let one f32 (f32 1.0))
+    (for s 0 steps
+      (par-for i 0 n
+        (let x f32 (field p i x))
+        (let y f32 (field p i y))
+        (let vx f32 (field p i vx))
+        (let vy f32 (field p i vy))
+        (let inv_m f32 (/ one (field p i mass)))
+        (let nvx f32 (+ (* vx damp) (* (* kspring x) (* inv_m dt))))
+        (let nvy f32 (+ (* vy damp) (* (- (* kspring y) grav) (* inv_m dt))))
+        (set-field p i vx nvx)
+        (set-field p i vy nvy)
+        (set-field p i x (fma nvx dt x))
+        (set-field p i y (fma nvy dt y))))
+    (var ke f64 0.0)
+    (reduce-sum ke i 0 n
+      (f64 (* (f32 0.5) (* (field p i mass) (+ (* (field p i vx) (field p i vx)) (* (field p i vy) (field p i vy)))))))
+    (ret ke)))

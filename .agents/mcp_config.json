@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "axir": {
+      "command": "python3",
+      "args": [
+        "/REEMPLAZA_CON_TU_RUTA/axir_v04_antigravity/axir_mcp_server.py"
+      ]
+    }
+  }
+}

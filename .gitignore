@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+build*/
+dist/
+*.dll
+*.so
+*.dylib
+*.o
+*.exe
+.axir_*/
+*.axir.sig

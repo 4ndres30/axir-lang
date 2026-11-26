@@ -1,0 +1,15 @@
+(mod math_core @nostd
+  (intent "Pure deterministic scalar risk math primitives safe for SIMD auto-vectorization")
+  (invariant "No heap allocation, no I/O, no global state")
+
+  (fn clamp_nonneg @pure ((v val f64)) f64
+    (intent "Clamp negative values to zero without branching")
+    (invariant "ret >= 0.0")
+    (ret (max 0.0 v)))
+
+  (fn calc_risk @pure ((price val f64) (qty val f64) (vol val f64) (stress val f64)) f64
+    (intent "Compute stress-weighted exposure for a single active position")
+    (invariant "ret >= 0.0 when price, qty, vol, stress >= 0.0")
+    (let notional f64 (* price qty))
+    (let raw f64 (* notional (* vol stress)))
+    (ret (call clamp_nonneg raw))))
