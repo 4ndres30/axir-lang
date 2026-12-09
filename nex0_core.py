@@ -1807,46 +1807,17 @@ def patch_symbol_in_workspace(
 
     file_path = sl["file_path"]
     start_pos, end_pos = sl["span"]
+    kind = sl["kind"]
+
     with open(file_path, "rb") as bf:
         original_bytes = bf.read()
     with open(file_path, "r", encoding="utf-8") as f:
         original_text = f.read()
 
-    def _restore_exact_bytes() -> None:
-        with open(file_path, "wb") as rbf:
-            rbf.write(original_bytes)
-
-    new_text = original_text[:start_pos] + replacement_code.strip() + original_text[end_pos:]
-    with open(file_path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(new_text)
-
+    # --- Fase 1: validar replacement_code en memoria (ANTES de tocar el disco) ---
     try:
         rep_node = parse_sexpr(replacement_code)
-        if (
-            not isinstance(rep_node, SList)
-            or len(rep_node.items) < 2
-            or not isinstance(rep_node.items[0], Atom)
-            or str(rep_node.items[0].val) not in ("fn", "export-fn", "struct", "struct-soa", "union")
-        ):
-            _restore_exact_bytes()
-            diag = {
-                "error_code": "E_INVALID_PATCH_FORM",
-                "message": "replacement_code must be a single top-level (fn|export-fn|struct|struct-soa|union ...) form.",
-                "fix_hint": "Wrap the patched symbol in a single valid NEX-0 declaration.",
-            }
-            return {
-                "status": "rolled_back",
-                "error_code": "E_INVALID_PATCH_FORM",
-                "symbol": symbol,
-                "reason": "invalid_patch_form",
-                "fix_hint": diag["fix_hint"],
-                "diagnostics": [diag],
-            }
-        pv2 = ProjectVerifier()
-        pv2.load_directory(ws)
-        errs2 = pv2.verify_all()
     except SyntaxError as e:
-        _restore_exact_bytes()
         hint = "Balance all parentheses and provide a single valid NEX-0 S-expression."
         return {
             "status": "rolled_back",
@@ -1856,20 +1827,93 @@ def patch_symbol_in_workspace(
             "fix_hint": hint,
             "diagnostics": [{"error_code": "E_SYNTAX", "message": str(e), "fix_hint": hint}],
         }
-    except Exception as exc:
-        _restore_exact_bytes()
-        hint = "Inspect replacement_code and workspace permissions."
+    if (
+        not isinstance(rep_node, SList)
+        or len(rep_node.items) < 2
+        or not isinstance(rep_node.items[0], Atom)
+        or not isinstance(rep_node.items[1], Atom)
+    ):
         return {
             "status": "rolled_back",
-            "error_code": "E_PATCH_ABORTED",
+            "error_code": "E_INVALID_PATCH_FORM",
             "symbol": symbol,
-            "reason": "internal_rollback",
-            "fix_hint": hint,
-            "diagnostics": [{"error_code": "E_PATCH_ABORTED", "message": str(exc), "fix_hint": hint}],
+            "reason": "invalid_patch_form",
+            "fix_hint": "replacement_code must be a single top-level (fn|export-fn|struct|struct-soa|union ...) form.",
+            "diagnostics": [
+                {
+                    "error_code": "E_INVALID_PATCH_FORM",
+                    "message": "replacement_code must be a single top-level (fn|export-fn|struct|struct-soa|union ...) form.",
+                    "fix_hint": "Wrap the patched symbol in a single valid NEX-0 declaration.",
+                }
+            ],
+        }
+    rep_head = str(rep_node.items[0].val)
+    if rep_head not in ("fn", "export-fn", "struct", "struct-soa", "union"):
+        return {
+            "status": "rolled_back",
+            "error_code": "E_INVALID_PATCH_FORM",
+            "symbol": symbol,
+            "reason": "invalid_patch_form",
+            "fix_hint": "Use one of fn, export-fn, struct, struct-soa, union as the declaration head.",
+            "diagnostics": [
+                {
+                    "error_code": "E_INVALID_PATCH_FORM",
+                    "message": f"Invalid declaration head '{rep_head}'.",
+                    "fix_hint": "Use one of fn, export-fn, struct, struct-soa, union.",
+                }
+            ],
+        }
+    rep_symbol = str(rep_node.items[1].val)
+    if rep_symbol != symbol:
+        return {
+            "status": "rolled_back",
+            "error_code": "E_SYMBOL_MISMATCH",
+            "symbol": symbol,
+            "reason": "symbol_mismatch",
+            "fix_hint": f"replacement_code declares '{rep_symbol}', but the target symbol is '{symbol}'.",
+            "diagnostics": [
+                {
+                    "error_code": "E_SYMBOL_MISMATCH",
+                    "message": f"replacement_code declares '{rep_symbol}', but the target symbol is '{symbol}'.",
+                    "fix_hint": f"Make the first identifier in replacement_code match '{symbol}'.",
+                }
+            ],
+        }
+    kind_to_heads = {"function": ("fn", "export-fn"), "struct": ("struct", "struct-soa"), "union": ("union",)}
+    if rep_head not in kind_to_heads.get(kind, ()):
+        return {
+            "status": "rolled_back",
+            "error_code": "E_INVALID_PATCH_FORM",
+            "symbol": symbol,
+            "reason": "declaration_kind_mismatch",
+            "fix_hint": f"Target '{symbol}' is a {kind}; replacement_code must start with one of {kind_to_heads.get(kind, ())}.",
+            "diagnostics": [
+                {
+                    "error_code": "E_INVALID_PATCH_FORM",
+                    "message": f"Declaration kind mismatch: target '{symbol}' is {kind}, replacement starts with '{rep_head}'.",
+                    "fix_hint": f"Use a declaration head matching {kind}: {kind_to_heads.get(kind, ())}.",
+                }
+            ],
         }
 
+    # --- Fase 2: construir el nuevo texto completo en memoria y verificar con ProjectVerifier ---
+    new_text = original_text[:start_pos] + replacement_code.strip() + original_text[end_pos:]
+
+    pv2 = ProjectVerifier()
+    try:
+        pv2.load_source(new_text, path=file_path)
+    except SyntaxError as e:
+        hint = "Balance all parentheses and provide a single valid NEX-0 S-expression."
+        return {
+            "status": "rolled_back",
+            "error_code": "E_SYNTAX",
+            "symbol": symbol,
+            "reason": "syntax_error",
+            "fix_hint": hint,
+            "diagnostics": [{"error_code": "E_SYNTAX", "message": str(e), "fix_hint": hint}],
+        }
+    errs2 = pv2.verify_all()
     if errs2:
-        _restore_exact_bytes()
         return {
             "status": "rolled_back",
             "error_code": errs2[0].code,
@@ -1879,7 +1923,29 @@ def patch_symbol_in_workspace(
             "diagnostics": [d.to_dict() for d in errs2],
         }
 
+    # --- Fase 3: escribir de forma atomica (temporal + os.replace) solo si todo verifico ---
     pmap = pv2.generate_project_map(write_sig_files=write_sig)
+    tmp_path = file_path + ".tmp.nex0"
+    try:
+        with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(new_text)
+        os.replace(tmp_path, file_path)
+    except Exception as exc:
+        hint = "Inspect replacement_code and workspace permissions."
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        return {
+            "status": "rolled_back",
+            "error_code": "E_PATCH_ABORTED",
+            "symbol": symbol,
+            "reason": "internal_rollback",
+            "fix_hint": hint,
+            "diagnostics": [{"error_code": "E_PATCH_ABORTED", "message": str(exc), "fix_hint": hint}],
+        }
+
     return {
         "status": "ok",
         "symbol": symbol,
@@ -1969,12 +2035,27 @@ class AdaptiveCBackend:
                 return True
             if op in SCALAR_TYPES:
                 return False
-            if op == "field" and len(node.items) == 4:
+            if op == "field":
+                if len(node.items) == 4:
+                    bname = str(node.items[1].val)
+                    fname = str(node.items[3].val)
+                    for p in fsig.params:
+                        if p.name == bname and p.ty.is_buf() and p.ty.elem in self.pv.all_structs:
+                            return self.pv.all_structs[p.ty.elem].field_type(fname) == "f32"
+                elif len(node.items) == 3:
+                    ts = self._check_expr(node.items[1], {}, fsig)
+                    return ts is not None and ts.name == "f32"
+                return False
+            if op == "load" and len(node.items) >= 3:
                 bname = str(node.items[1].val)
-                fname = str(node.items[3].val)
-                for p in fsig.params:
-                    if p.name == bname and p.ty.is_buf() and p.ty.elem in self.pv.all_structs:
-                        return self.pv.all_structs[p.ty.elem].field_type(fname) == "f32"
+                return env.get(f"buf:{bname}", "") == "f32"
+            if op == "call" and len(node.items) >= 2:
+                callee_name = str(node.items[1].val)
+                if callee_name in self.pv.all_fns:
+                    return self.pv.all_fns[callee_name].ret_type.name == "f32"
+                return False
+            if op == "if" and len(node.items) >= 4:
+                return self._expr_is_f32(node.items[2], env, fsig) and self._expr_is_f32(node.items[3], env, fsig)
             if op in ("+", "-", "*", "/", "max", "min", "fma"):
                 return any(self._expr_is_f32(ch, env, fsig) for ch in node.items[1:])
         return False
@@ -2040,15 +2121,23 @@ class AdaptiveCBackend:
         if op in ("max", "min"):
             a = self._emit_expr(node.items[1], env, fsig)
             b = self._emit_expr(node.items[2], env, fsig)
-            cmp_op = ">" if op == "max" else "<"
-            return f"(({a}) {cmp_op} ({b}) ? ({a}) : ({b}))"
+            f32 = self._expr_is_f32(node, env, fsig)
+            if f32:
+                fn = "nex0_max_f32" if op == "max" else "nex0_min_f32"
+            else:
+                fn = "nex0_max_f64" if op == "max" else "nex0_min_f64"
+            return f"{fn}({a}, {b})"
         if op == "fma":
             a = self._emit_expr(node.items[1], env, fsig)
             b = self._emit_expr(node.items[2], env, fsig)
             c = self._emit_expr(node.items[3], env, fsig)
             if self.wasm_mode:
                 return f"(({a}) * ({b}) + ({c}))"
-            fn_fma = "__builtin_fmaf" if self._expr_is_f32(node, env, fsig) else "__builtin_fma"
+            f32 = self._expr_is_f32(node, env, fsig)
+            if self._nostd:
+                fn_fma = "nex0_fma_f32" if f32 else "nex0_fma_f64"
+                return f"{fn_fma}({a}, {b}, {c})"
+            fn_fma = "__builtin_fmaf" if f32 else "__builtin_fma"
             return f"{fn_fma}({a}, {b}, {c})"
         if op == "if":
             c = self._emit_expr(node.items[1], env, fsig)
@@ -2137,9 +2226,14 @@ class AdaptiveCBackend:
             ivar = c_ident(str(node.items[1].val))
             s = self._emit_expr(node.items[2], env, fsig)
             e = self._emit_expr(node.items[3], env, fsig)
-            if op == "par-for" and not self.wasm_mode:
+            if op == "par-for" and not self.wasm_mode and not self._nostd:
+                lines.append(f"{pad}const int64_t _nex0_end = ({e});")
                 lines.append(f"{pad}#if defined(_OPENMP)")
-                lines.append(f"{pad}#pragma omp parallel for schedule(static)")
+                lines.append(f"{pad}#pragma omp parallel for simd schedule(static) if((_nex0_end - ({s})) >= 16384)")
+                lines.append(f"{pad}#endif")
+            elif op == "for" and not self.wasm_mode and not self._nostd:
+                lines.append(f"{pad}#if defined(_OPENMP)")
+                lines.append(f"{pad}#pragma omp simd")
                 lines.append(f"{pad}#endif")
             lines.append(f"{pad}for (int64_t {ivar} = {s}; {ivar} < ({e}); ++{ivar}) {{")
             sub = dict(env)
@@ -2153,9 +2247,10 @@ class AdaptiveCBackend:
             s = self._emit_expr(node.items[3], env, fsig)
             e = self._emit_expr(node.items[4], env, fsig)
             rop = "+" if op == "reduce-sum" else "max"
-            if fsig.effect == "@par" and not self.wasm_mode:
+            if fsig.effect == "@par" and not self.wasm_mode and not self._nostd:
+                lines.append(f"{pad}const int64_t _nex0_end = ({e});")
                 lines.append(f"{pad}#if defined(_OPENMP)")
-                lines.append(f"{pad}#pragma omp parallel for reduction({rop}:{acc})")
+                lines.append(f"{pad}#pragma omp parallel for simd reduction({rop}:{acc}) schedule(static) if((_nex0_end - ({s})) >= 16384)")
                 lines.append(f"{pad}#endif")
             lines.append(f"{pad}for (int64_t {ivar} = {s}; {ivar} < ({e}); ++{ivar}) {{")
             sub = dict(env)
@@ -2214,6 +2309,8 @@ class AdaptiveCBackend:
         return lines
 
     def emit(self) -> str:
+        nostd_all = all(m.nostd for m in self.pv.modules.values())
+        self._nostd = nostd_all
         out: List[str] = [
             "/* Generated by NEX-0 v1.2 Unified Compiler (Freestanding C11 + 32B SIMD + WASM) */",
             "typedef unsigned char uint8_t;",
@@ -2227,8 +2324,35 @@ class AdaptiveCBackend:
             "",
         ]
 
+        # Helpers tipados sin doble evaluacion (max/min/fma) + bare-metal fma fallback
+        out.extend([
+            "static inline float nex0_max_f32(float a, float b) { return a > b ? a : b; }",
+            "static inline float nex0_min_f32(float a, float b) { return a < b ? a : b; }",
+            "static inline double nex0_max_f64(double a, double b) { return a > b ? a : b; }",
+            "static inline double nex0_min_f64(double a, double b) { return a < b ? a : b; }",
+            "static inline int64_t nex0_max_i64(int64_t a, int64_t b) { return a > b ? a : b; }",
+            "static inline int64_t nex0_min_i64(int64_t a, int64_t b) { return a < b ? a : b; }",
+            "static inline float nex0_fma_f32(float a, float b, float c) {",
+            "#if defined(__FMA__) || defined(__ARM_FEATURE_FMA)",
+            "  return __builtin_fmaf(a, b, c);",
+            "#else",
+            "  return (a)*(b)+(c);",
+            "#endif",
+            "}",
+            "static inline double nex0_fma_f64(double a, double b, double c) {",
+            "#if defined(__FMA__) || defined(__ARM_FEATURE_FMA)",
+            "  return __builtin_fma(a, b, c);",
+            "#else",
+            "  return (a)*(b)+(c);",
+            "#endif",
+            "}",
+            "",
+        ])
+
         if self.wasm_mode:
             out.append("#define NEX0_EXPORT __attribute__((visibility(\"default\")))")
+        elif nostd_all:
+            out.append("#define NEX0_EXPORT")
         else:
             out.append("#if defined(_WIN32)")
             out.append("#define NEX0_EXPORT __declspec(dllexport)")
@@ -2238,12 +2362,12 @@ class AdaptiveCBackend:
         out.append("")
 
         # Runtime SIMD detector (with backward-compatible alias axir_active_simd_bits)
-        if self.adaptive_multiversion:
+        if self.adaptive_multiversion and not self._nostd:
             out.extend([
                 "static inline int32_t _nex0_detect_simd_bits(void) {",
                 "#if defined(__x86_64__) || defined(_M_X64)",
                 "  __builtin_cpu_init();",
-                "  if (__builtin_cpu_supports(\"avx512f\")) return 512;",
+                "  if (__builtin_cpu_supports(\"avx512f\") && __builtin_cpu_supports(\"avx512dq\")) return 512;",
                 "  if (__builtin_cpu_supports(\"avx2\") && __builtin_cpu_supports(\"fma\")) return 256;",
                 "#endif",
                 "  return 128;",
@@ -2303,7 +2427,7 @@ class AdaptiveCBackend:
                 cname = c_ident(fsig.name)
                 body_lines = self._emit_fn_body(fsig)
 
-                if self.adaptive_multiversion and fsig.exported and fsig.effect == "@par":
+                if self.adaptive_multiversion and not self._nostd and fsig.exported and fsig.effect == "@par":
                     for suffix, attr in (
                         ("_sse", ""),
                         ("_avx2", '__attribute__((target("avx2,fma"))) '),
