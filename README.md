@@ -1,65 +1,74 @@
-# AXIR — AI-Executable Intermediate Representation (v0.6.2)
+# NEX-0 — AI-Executable Intermediate Representation (v1.3.0)
 
-[Leer en Español](README.es.md)
+**NEX-0** es un lenguaje compilado nativo escrito al 100 % en **Rust**, diseñado para **agentes de IA** (no para ergonomía humana). Combina un AST canónico de S-expresiones (`.nex`) con tipos explícitos, efectos (`@pure` / `@par`), verificación estática, memoria `@soa` cache-optimal, generación de código C23 y OpenCL, y un servidor MCP STDIO para entornos de desarrollo de agentes.
 
-**AXIR** is an experimental, AI-native compiled programming language designed for **AI agents rather than human ergonomics**. Instead of forcing LLMs to write human-oriented boilerplate or fight slow interpreted runtimes, AXIR pairs a token-dense canonical S-expression AST with strict static verification, anti-context-loss tooling, cache-optimal `@soa` memory layouts, and hardware-adaptive CPU + GPU compilation.
+Cero dependencias de Python. Cero recolector de basura. Cero `unsafe` en la ruta crítica de emisiones.
 
-## Core Design Pillars
+## Politica cero Python (PYTHON-ZERO)
 
-- **Token-Dense Canonical Grammar:** Unambiguous S-expression syntax with explicit types, ownership (`own`, `ref`, `mut`), and effects (`@pure`, `@par`, `@io`). Zero garbage collector.
-- **Anti-Context-Loss Engine (`axir_project_map` & `axir_slice`):** Automatically strips implementation bodies into `.axir.sig` interface maps and extracts minimal dependency subgraphs with embedded `(intent ...)` and `(invariant ...)` architectural memory.
-- **Bare-Metal Ready (`@nostd`):** Enforces zero OS/heap/IO dependencies and verifies freestanding compilation (`gcc -ffreestanding -c`).
-- **Cache- & Energy-Optimal `@soa` Memory:** `(struct-soa ...)` automatically lowers struct arrays into contiguous, SIMD-friendly column buffers (50% less RAM and bandwidth when paired with `f32`).
-- **Hardware-Adaptive Execution (CPU + GPU):**
-  - `profile="adaptive"` compiles **one universal `.dll`/`.so`** with runtime CPUID dispatch (`AVX-512` → `AVX2+FMA` → `SSE4.2`).
-  - Zero-install dynamic OpenCL GPU runtime (`OpenCL.dll` / `libOpenCL.so.1` via pure `ctypes` — works on NVIDIA, AMD, and Intel GPUs without installing CUDA Toolkit), with **live ~5 ms PCIe bandwidth auto-calibration** (`~/.axir_hw_cache.json`) and automatic CPU fallback.
-- **Native MCP Server for Agentic IDEs:** Zero-dependency STDIO JSON-RPC 2.0 server ready for **Google Antigravity IDE**, Cursor, VS Code, and JetBrains AI Assistant.
+Este release es **100 % Rust nativo + `.nex`**. No se escribe, edita ni ejecuta código `.py` como fuente de verdad.
 
-## Verified Real-World Benchmarks
+- El código Python heredado quedó archivado como **referencia congelada de solo lectura** en `_ref_python/` (y `_ref_python/tests/`). Se consulta como historia, no se compila ni se ejecuta.
+- Cualquier archivo `.py` nuevo se rechaza.
 
-### 1. 2D Particle Physics (3,000,000 particles × 100 steps = 300M updates)
-*Hardware: Windows Laptop — Intel Core 10th Gen (8 threads, AVX2+FMA) + NVIDIA GeForce GTX 1650 (4 GB VRAM, OpenCL without CUDA Toolkit), compiled & run directly from Google Antigravity IDE.*
+## Norte del proyecto (NEX-0)
 
-| Implementation | Time (ms) | Throughput | RAM | Speedup vs. CPU AVX2 |
-| :--- | ---: | ---: | ---: | ---: |
-| **AXIR v0.6.1 GPU (GTX 1650, VRAM compute)** | **73.91 ms** | **4,058.9 M updates/s** | 57.2 MB | **5.40×** |
-| **AXIR v0.6.1 GPU Total (incl. 17.03 ms PCIe)** | **90.94 ms** | **3,298.9 M updates/s** | 57.2 MB | **4.39×** |
-| **AXIR v0.5 CPU Adaptive (`@soa f32`, AVX2)** | **398.82 ms** | 752.2 M updates/s | 57.2 MB | 1.00× |
+1. **Entendimiento, lectura y modificación por IA:** símbolos autodescriptivos, tipos explícitos, pocas abstracciones innecesarias, comentado denso de intención, estructuras planas y predecibles.
+2. **Aprovechamiento del hardware:** CPU Intel i5-10300H (AVX2 + FMA), GPU NVIDIA GTX 1650 (Turing SM 7.5, OpenCL), WASM SIMD128, NextZero OS (`@nostd`, sin stdlib pesada donde sea posible).
+3. **Eficiencia energética, de potencia y de tiempo:** mínimos ciclos, allocations y movimientos de memoria; algoritmos lineales y cache-friendly.
 
-*(On the same laptop for 10 steps / 30M updates: Pure Python took **13,232.78 ms**, AXIR AoS `f64` took **116.25 ms**, AXIR `@soa f32` CPU took **44.31–48.92 ms**, and AXIR GPU total took **37.52 ms**.)*
+## Workspace: 4 crates
 
-### 2. Server CPU Scaling (Intel Xeon 6985P-C, AVX-512, Linux)
-- **3M particles × 10 steps (`adaptive` auto-dispatched to 512-bit AVX-512):** `@soa f32` **12.13 ms** (**2,472.9 M updates/s**, 57.2 MB RAM) vs. AoS `f64` **56.01 ms** (114.4 MB RAM) → **4.62× faster & 50% less RAM**.
-- **5M `float64` Fused AXPY+ReLU + Dot Product:** AXIR **3.46 ms** vs. Hand-tuned C (`-O3 -march=native -fopenmp`) **3.62 ms** vs. Standard C (`gcc -O3`) **11.13 ms** (**3.2× faster**) vs. NumPy **39.13 ms** (**11.2× faster**).
+| Crate | Versión | Capacidades |
+|---|---|---|
+| `nex0-core` | 0.1.0 | Núcleo: lexer, parser, AST/IR, verifier estático. `ai_map`: `emit_ai_map` (mapa compacto `#AXIR-MAP v1`), `slice_symbol` (slice bidireccional de símbolo con callees/callers/tipos transitivos/hash de firma) y `patch_symbol_transactional` (parche transaccional: valida parse + verificación estática **antes** de escribir, `.tmp` + `rename` atómico, rollback byte-exacto ante fallo). |
+| `nex0-codegen` | 0.1.0 | Emisión de código: **C23** modo `@nostd`/freestanding (sin libm, sin OpenMP, sin `NEX0_EXPORT`, `fma` con guardia) y modo host con **OpenMP energético** en `par-for` / `reduce-sum` / `reduce-max` con umbral `if((_nx_end - _nx_s) >= 16384)`; kernels **OpenCL** SoA (`float4`, `half4`, `char4 i8`) con perfiles Strict/Balanced/Fast; descriptor **ABI JSON** (`nex0/1.3`); puentes **Rust FFI** (`extern "C"`), **TypeScript `koffi`** y **WASM `AudioWorklet`** (`AudioWorkletProcessor`, vistas `Float32Array` cacheadas, `process()` sincrónico sin `async`, `out_ptr` para retornos de struct). |
+| `nex0-opencl` | 1.3.0 | Capa OpenCL: `ffi` sondeo headless opcional de `libOpenCL` (nunca panic); `roofline` modelo Roofline y despachador **Optimus** de 3 niveles (CPU AVX2 / iGPU compartida / dGPU residente / dGPU despertar desde D3cold); `arena` **`PersistentSoAArena`** (presupuesto de VRAM, alineación 128 B, 3 GiB por defecto / 4 GiB GTX 1650); `clbin_cache` caché atómica de binarios `.clbin` con cuota y evicción, fuera de `C:`. |
+| `nex0-mcp` | 1.3.0 | Servidor **MCP STDIO JSON-RPC 2.0** (puro Rust, cero dependencias externas). 5 herramientas: `nex0_boot`, `nex0_patch_verify_bench`, `nex0_emit_c23`, `nex0_emit_opencl_and_abi`, `nex0_refresh_ai_map`. |
 
-## Quick Start with Google Antigravity IDE
+## Kernels de referencia
 
-Prerequisites: **Python 3.10+** and **GCC** (Linux/macOS built-in; Windows via MinGW-w64/MSYS2). No external Python packages required for the compiler or MCP server (`numpy` optional for benchmark scripts).
+Cinco kernels `.nex` en `kernels/` (todos `@nostd`, verificados estáticamente): `biblioteca_vector_rrf`, `clinica_metricas_live`, `dsp_vad_pre`, `tributario_sii_clp`, `utf8_guardias_clinicas`. Usan structs `@soa`, uniones discriminadas, efectos `@pure`/`@par`, `par-for`, `reduce-sum`, `match` exhaustivo y `export-fn`.
 
-1. Clone or unzip this repository (e.g. `C:\axir-lang` or `~/axir-lang`).
-2. Add the server to `~/.gemini/config/mcp_config.json` (or `.agents/mcp_config.json`):
+## Mapa de IA (`.nemo/MAP.sil`)
 
-```json
-{
-  "mcpServers": {
-    "axir": {
-      "command": "python",
-      "args": ["/absolute/path/to/axir-lang/axir_mcp_server.py"]
-    }
-  }
-}
+La herramienta `nex0_refresh_ai_map` parsea todos los `*.nex` de `kernels/` y escribe de forma atómica (`.tmp` + `rename`) el mapa compacto `.nemo/MAP.sil`:
+
 ```
-*(Use `"python3"` on Linux/macOS and escaped backslashes `\\` on Windows.)*
+#AXIR-MAP v1
+M biblioteca_vector_rrf  [@nostd] uses: inv:1
+F buscar_coseno_filtrado par  [@export] [L9:L38] (corpus:buf(f32),query:buf(f32),...) -> i64 deps: hash:0000b0e0
+...
+```
 
-3. Restart Antigravity, open the folder, and run the automated end-to-end test:
+Cada módulo (`M`), struct (`S`), union (`U`) y función (`F`) ocupa ~1 línea con nombre, efecto, rango de líneas, parámetros, tipo de retorno, dependencias y hash FNV-1a de firma.
+
+## Servidor MCP STDIO
+
+Punto de entrada STDIO JSON-RPC 2.0. Ejemplo de refresco del mapa de IA:
+
 ```bash
-python tests/test_v062_full.py
+printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nex0_refresh_ai_map","arguments":{"kernels_dir":"kernels","out_path":".nemo/MAP.sil"}}}\n' | \
+  TMPDIR="$PWD/.cache/tmp" cargo run -q -p nex0-mcp
 ```
 
-## Roadmap
-- **v0.7:** Direct MLIR/LLVM IR emission (eliminating the C11 lowering stage) + persistent VRAM arenas.
-- **v0.8:** Optional CUDA Tensor Core backend + string/byte slices + standalone `.exe`/ELF builds.
-- **Long-term:** AI-native heterogeneous runtime and zero-copy systems layer.
+Respuesta esperada: `{"ok":true,"kernels_parsed":5,"out_path":".nemo/MAP.sil"}`.
 
-## License
+## Verificación
+
+Los temporales quedan dentro del árbol del proyecto (`.cache/tmp`), nunca fuera ni en `C:`:
+
+```bash
+export TMPDIR="$PWD/.cache/tmp"
+export TEMP="$PWD/.cache/tmp"
+export TMP="$PWD/.cache/tmp"
+
+# Suite completa del workspace (4 crates)
+TMPDIR="$PWD/.cache/tmp" cargo test --workspace
+```
+
+Esto ejecuta: parseo y verificación estática de los 5 kernels (incluidos 5 casos negativos P0: `E_PURE_CALLS_PAR`, `E_PAR_DATA_RACE`, `E_REDUCE_INVALID_STMT`, `E_ALIAS_MUT_BUF`, `E_EXHAUSTIVE_MATCH`), emisión de `#AXIR-MAP v1` con ahorro >= 65 % de bytes, patch transaccional válido + rollback byte-exacto, emisión C23 `@nostd` (cero `__builtin_cpu_init`, `#pragma omp`, `NEX0_EXPORT`) compilable con `gcc -std=c23 -ffreestanding`, OpenMP con umbral 16384, kernels OpenCL `float4`/`half4`/`char4 i8`, despachador Optimus (D3cold vs residente, ahorro f16/i8), `PersistentSoAArena` (presupuesto VRAM, alineación 128 B), caché `.clbin` atómico con cuota, sondeo OpenCL headless sin panic, puentes FFI/koffi/AudioWorklet y las 5 herramientas MCP.
+
+## Licencia
+
 MIT License — see [LICENSE](LICENSE).
