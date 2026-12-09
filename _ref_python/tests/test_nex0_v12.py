@@ -84,7 +84,9 @@ def run_adversarial_mcp_and_patch_tests(proc, tmp_dir: str) -> int:
     proc.stdin.write("[1, 2, 3]\n")
     proc.stdin.flush()
     err_arr = json.loads(proc.stdout.readline())
-    assert err_arr["error"]["code"] == -32600
+    assert err_arr["error"]["code"] == -32700
+    err_arr2 = json.loads(proc.stdout.readline())
+    assert err_arr2["error"]["code"] == -32600
 
     proc.stdin.write('{"jsonrpc":"2.0","id":101,"method":"tools/call","params":"not-a-dict"}\n')
     proc.stdin.flush()
@@ -290,9 +292,16 @@ def main():
                 "output_dir": out_dir,
                 "module_name": "ta_suite_v12",
             })
-            assert not is_err and os.path.exists(wasm["c_wasm_source_path"]) and os.path.exists(wasm["wasm_ts_bridge_path"])
+            # C source + TS bridge are always emitted; wasm_compiled may be False
+            # when no emcc/clang WASM toolchain is available (isError: True then).
+            assert os.path.exists(wasm["c_wasm_source_path"]) and os.path.exists(wasm["wasm_ts_bridge_path"])
+            if not wasm.get("wasm_compiled"):
+                assert is_err is True, f"Expected isError=True when wasm_compiled=False, got {wasm}"
+            else:
+                assert not is_err and os.path.exists(wasm["wasm_path"])
             wasm_ts_txt = open(wasm["wasm_ts_bridge_path"], encoding="utf-8").read()
             assert "i32View:" in wasm_ts_txt and "i64View:" in wasm_ts_txt
+            assert "instantiateNex0WasmSync" in wasm_ts_txt
 
             # 4. LIVE C-ABI execution of all 5 production kernels via ctypes!
             bridge = load_py_module("ta_suite_bridge", comp["python_bridge_path"])
@@ -404,6 +413,47 @@ def main():
     finally:
         proc.terminate()
         proc.wait(timeout=5)
+
+    run_p0_unit_tests(tmp_dir)
+
+
+def run_p0_unit_tests(tmp_dir: str) -> None:
+    """Pruebas unitarias básicas para los fixes P0 del Bloque 1 (v1.3.0)."""
+    # P0-1: @pure no debe invocar @par
+    pv = nex0.ProjectVerifier()
+    pv.load_source("(mod m (fn g @par ((x val i64)) i64 (ret x)) (fn f @pure ((x val i64)) i64 (ret (call g x))))")
+    errs = pv.verify_all()
+    assert any(e.code == "E_PURE_CALLS_PAR" for e in errs), f"P0-1 falló: {errs}"
+
+    # P0-2: set sobre var externo dentro de par-for
+    pv = nex0.ProjectVerifier()
+    pv.load_source("(mod m (fn f @par ((x val i64)) i64 (var acc i64 0) (par-for i 0 10 (set acc 1)) (ret x)))")
+    errs = pv.verify_all()
+    assert any(e.code == "E_SET_EXTERNAL_IN_PAR_FOR" for e in errs), f"P0-2 falló: {errs}"
+
+    # P0-3: ret/store en preamble de reduce-sum/reduce-max
+    pv = nex0.ProjectVerifier()
+    pv.load_source("(mod m (fn f @pure ((acc val f64)) f64 (reduce-sum acc i 0 10 (ret 1.0) (* i 2.0))))")
+    errs = pv.verify_all()
+    assert any(e.code == "E_REDUCE_PREAMBLE_STMT" for e in errs), f"P0-3 falló: {errs}"
+
+    # P0-4: no-aliasing mut + ref/mut del mismo buffer en call
+    pv = nex0.ProjectVerifier()
+    pv.load_source("(mod m (fn g @pure ((a mut (buf f32)) (b ref (buf f32))) void (store a 0 (f32 1.0))) (fn f @pure ((x mut (buf f32))) void (call g x x)))")
+    errs = pv.verify_all()
+    assert any(e.code == "E_BUFFER_ALIASING" for e in errs), f"P0-4 falló: {errs}"
+
+    # P0-5: patch_symbol_in_workspace es transaccional: symbol mismatch y kind mismatch
+    import tempfile
+    with tempfile.TemporaryDirectory(dir=tmp_dir) as d:
+        with open(os.path.join(d, "t.nex"), "w", encoding="utf-8") as f:
+            f.write("(mod t @nostd (fn foo @pure ((x val i64)) i64 (ret x)))")
+        res = nex0.patch_symbol_in_workspace(d, "foo", "(export-fn bar @pure ((x val i64)) i64 (ret x))")
+        assert res["status"] == "rolled_back" and res["error_code"] == "E_SYMBOL_MISMATCH", f"P0-5a falló: {res}"
+        res2 = nex0.patch_symbol_in_workspace(d, "foo", "(struct foo @packed (a u8))")
+        assert res2["status"] == "rolled_back" and res2["error_code"] == "E_INVALID_PATCH_FORM", f"P0-5b falló: {res2}"
+
+    print(json.dumps({"p0_unit_tests": "PASS"}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

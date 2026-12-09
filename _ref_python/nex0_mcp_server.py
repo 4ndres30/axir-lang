@@ -21,6 +21,7 @@ import sys
 import tempfile
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutTimeoutError
 from typing import Any, Dict, List, Optional
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -28,6 +29,24 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 import nex0_core as nex0
+
+# ---------------------------------------------------------------------------
+# Proteccion disco C: redireccionar temporales y cache OpenCL/CUDA fuera de C:
+# fijar NEX0_TMPDIR/TEMP/TMP/TMPDIR, tempfile.tempdir, CUDA_CACHE_DISABLE y
+# CUDA_CACHE_PATH apuntando a <repo>/.cache/tmp (antes de importar nex0_gpu).
+# ---------------------------------------------------------------------------
+_repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_cache_tmp = os.path.join(_repo_root, ".cache", "tmp")
+os.makedirs(_cache_tmp, exist_ok=True)
+os.environ["NEX0_TMPDIR"] = _cache_tmp
+os.environ["TEMP"] = _cache_tmp
+os.environ["TMP"] = _cache_tmp
+os.environ["TMPDIR"] = _cache_tmp
+tempfile.tempdir = _cache_tmp
+os.environ["CUDA_CACHE_DISABLE"] = "1"
+os.environ["CUDA_CACHE_PATH"] = os.path.join(_cache_tmp, "ocl_cache")
+os.makedirs(os.environ["CUDA_CACHE_PATH"], exist_ok=True)
+
 import nex0_gpu
 import nex0_bridges
 import nex0_app
@@ -121,11 +140,22 @@ def _is_strict_int(val: Any) -> bool:
 
 
 def _json_result(payload: Dict[str, Any], is_error: bool = False) -> Dict[str, Any]:
-    res: Dict[str, Any] = {"content": [{"type": "text", "text": json.dumps(payload, indent=2, ensure_ascii=False)}]}
+    res: Dict[str, Any] = {"content": [{"type": "text", "text": json.dumps(payload, separators=(",", ":"), ensure_ascii=False)}]}
     if is_error:
         res["isError"] = True
     return res
 
+
+def _truncate_text(s: Optional[str], max_len: int = 2048) -> str:
+    """Trunca stdout/stderr de subprocesos a <= max_len caracteres (cabeza + cola)."""
+    if s is None:
+        return ""
+    s = str(s)
+    if len(s) <= max_len:
+        return s
+    half = max_len // 2
+    dropped = len(s) - max_len
+    return s[:half] + f"\n...[truncated {dropped} chars]..." + s[-half:]
 
 def _err_result(
     error_code: str,
@@ -316,7 +346,12 @@ def _dispatch_tool(name: Any, args: Any) -> Dict[str, Any]:
             return _err_result("E_INVALID_ARGS", f"Invalid n_docs={raw_n!r}; expected integer in [1, 500000].", "Pass positive integer n_docs (e.g. 30000).")
         if not _is_strict_int(raw_d) or not (1 <= raw_d <= 8192):
             return _err_result("E_INVALID_ARGS", f"Invalid dim={raw_d!r}; expected integer in [1, 8192].", "Pass positive integer dim (e.g. 768).")
-        res = nex0_gpu.ocl_rt.benchmark_arena_cosine(n_docs=raw_n, dim=raw_d)
+        try:
+            with ThreadPoolExecutor(max_workers=1) as _ex:
+                _fut = _ex.submit(nex0_gpu.ocl_rt.benchmark_arena_cosine, n_docs=raw_n, dim=raw_d)
+                res = _fut.result(timeout=60.0)
+        except FutTimeoutError:
+            return _err_result("E_TIMEOUT", "nex0_benchmark_arena exceeded 60s timeout.", "Reduce n_docs or dim, or disable OpenCL via NEX0_DISABLE_OPENCL=1.")
         return _json_result(res)
 
     if name == "nex0_detect_hardware":
@@ -359,9 +394,9 @@ def _dispatch_tool(name: Any, args: Any) -> Dict[str, Any]:
                 "E_PROFILE_FAILED",
                 f"Benchmark script exited with code {res.returncode}.",
                 "Inspect stderr to fix the benchmark script.",
-                extra={"returncode": res.returncode, "stderr": res.stderr},
+                extra={"returncode": res.returncode, "stderr": _truncate_text(res.stderr)},
             )
-        return _json_result({"status": "ok", "wall_ms": elapsed_ms, "stdout": res.stdout.strip()})
+        return _json_result({"status": "ok", "wall_ms": elapsed_ms, "stdout": _truncate_text(res.stdout.strip())})
 
     if name == "nex0_build_app":
         out_raw = args.get("output_dir")
@@ -408,7 +443,7 @@ def _dispatch_tool(name: Any, args: Any) -> Dict[str, Any]:
             payload["web_path"] = wp
             payload["web_bytes"] = os.path.getsize(wp)
         if target in ("native", "all"):
-            payload["native"] = nex0_app.emit_native_app(app_ir, out_dir, stem)
+            payload["native"] = nex0_app.emit_native_app(app_ir, out_dir, stem, timeout_sec=30.0)
         return _json_result(payload)
 
     if name == "nex0_check" and isinstance(args.get("code"), str) and args["code"].strip():
@@ -523,11 +558,20 @@ def _dispatch_tool(name: Any, args: Any) -> Dict[str, Any]:
                     compiled, compiler_used = (r.returncode == 0), "clang-wasm32"
             except subprocess.TimeoutExpired:
                 compiled, compiler_used = False, "timeout"
+        if not compiled:
+            return _json_result({
+                "status": "error",
+                "wasm_compiled": False,
+                "compiler": compiler_used,
+                "stderr": _truncate_text("WASM compilation failed: no emcc/clang available or compilation failed.", 2048),
+                "c_wasm_source_path": c_path,
+                "wasm_ts_bridge_path": ts_wasm_path,
+            }, is_error=True)
         return _json_result({
             "status": "ok",
-            "wasm_compiled": compiled,
+            "wasm_compiled": True,
             "compiler": compiler_used,
-            "wasm_path": wasm_path if compiled else None,
+            "wasm_path": wasm_path,
             "c_wasm_source_path": c_path,
             "wasm_ts_bridge_path": ts_wasm_path,
         })
@@ -551,7 +595,7 @@ def _dispatch_tool(name: Any, args: Any) -> Dict[str, Any]:
                     "Bare-metal -ffreestanding compilation failed.",
                     "Ensure module avoids host OS headers and undefined C symbols.",
                     status="freestanding_error",
-                    extra={"stderr": res.stderr},
+                    extra={"stderr": _truncate_text(res.stderr)},
                 )
             return _json_result({"status": "ok", "mode": "ffreestanding", "object_bytes": os.path.getsize(o_file)})
 
@@ -590,7 +634,7 @@ def _dispatch_tool(name: Any, args: Any) -> Dict[str, Any]:
                     "Native C11 shared library compilation failed.",
                     "Inspect gcc stderr and verify module types and symbols.",
                     status="backend_error",
-                    extra={"cmd": " ".join(cmd), "stderr": res.stderr},
+                    extra={"cmd": " ".join(cmd), "stderr": _truncate_text(res.stderr)},
                 )
 
         cl_src, cl_meta = nex0_gpu.OpenCLBackend(pv).emit()
@@ -670,6 +714,7 @@ def main() -> None:
         try:
             req = json.loads(line)
         except json.JSONDecodeError:
+            send_response({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error: invalid JSON"}})
             continue
         if not isinstance(req, dict):
             send_response({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: expected JSON object"}})
@@ -681,6 +726,9 @@ def main() -> None:
                 send_response({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params: expected JSON object"}})
             continue
         params = raw_params or {}
+        # Notificaciones JSON-RPC (id ausente/null) nunca reciben respuesta.
+        if req_id is None:
+            continue
         if method == "initialize":
             send_response({
                 "jsonrpc": "2.0",

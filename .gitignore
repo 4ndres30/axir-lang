@@ -1,5 +1,6 @@
 __pycache__/
 .cache/
+target/
 *.py[cod]
 build*/
 build_test_*

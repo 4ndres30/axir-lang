@@ -123,6 +123,8 @@ def emit_python_bridge(
             lines.append("")
 
     lines.append("def load_library(so_path: str):")
+    lines.append("    if os.name == \"nt\" and hasattr(os, \"add_dll_directory\"):")
+    lines.append("        os.add_dll_directory(os.path.dirname(os.path.abspath(so_path)))")
     lines.append("    lib = ctypes.CDLL(os.path.abspath(so_path))")
     lines.append("    lib.nex0_active_simd_bits.argtypes = []; lib.nex0_active_simd_bits.restype = ctypes.c_int32")
     lines.append("    lib.axir_active_simd_bits.argtypes = []; lib.axir_active_simd_bits.restype = ctypes.c_int32")
@@ -315,7 +317,7 @@ def emit_rust_ffi_bridge(pv: core.ProjectVerifier) -> str:
                 continue
             sn = core.c_ident(sdef.name)
             repr_attr = "#[repr(C, packed)]" if sdef.packed else "#[repr(C)]"
-            lines.append("#[derive(Debug, Copy, Clone)]")
+            lines.append("#[derive(Copy, Clone)]")
             lines.append(repr_attr)
             lines.append(f"pub struct {sn} {{")
             for k, v in sdef.fields:
@@ -424,6 +426,37 @@ def emit_wasm_ts_bridge(pv: core.ProjectVerifier, wasm_filename: str = "module.w
         "    i64View: (ptr: number, len: number) => new BigInt64Array(exports.memory.buffer, ptr, len),",
         "    f32View: (ptr: number, len: number) => new Float32Array(exports.memory.buffer, ptr, len),",
         "    f64View: (ptr: number, len: number) => new Float64Array(exports.memory.buffer, ptr, len),",
+        "  };",
+        "}",
+        "",
+        "export function instantiateNex0WasmSync(module: WebAssembly.Module, memory?: WebAssembly.Memory) {",
+        "  const mem = memory || new WebAssembly.Memory({ initial: 1 });",
+        "  const { instance } = WebAssembly.instantiate(module, { env: { memory: mem } });",
+        "  const exports = instance.exports as unknown as Nex0WasmExports;",
+        "  let _buffer: ArrayBuffer = mem.buffer;",
+        "  let _u8 = new Uint8Array(_buffer);",
+        "  let _i32 = new Int32Array(_buffer);",
+        "  let _i64 = new BigInt64Array(_buffer);",
+        "  let _f32 = new Float32Array(_buffer);",
+        "  let _f64 = new Float64Array(_buffer);",
+        "  const _resync = () => {",
+        "    if (exports.memory.buffer !== _buffer) {",
+        "      _buffer = exports.memory.buffer;",
+        "      _u8 = new Uint8Array(_buffer);",
+        "      _i32 = new Int32Array(_buffer);",
+        "      _i64 = new BigInt64Array(_buffer);",
+        "      _f32 = new Float32Array(_buffer);",
+        "      _f64 = new Float64Array(_buffer);",
+        "    }",
+        "  };",
+        "  return {",
+        "    exports,",
+        "    memory: mem,",
+        "    u8View: (ptr: number, len: number) => { _resync(); return _u8.subarray(ptr, ptr + len); },",
+        "    i32View: (ptr: number, len: number) => { _resync(); return _i32.subarray(ptr, ptr + len); },",
+        "    i64View: (ptr: number, len: number) => { _resync(); return _i64.subarray(ptr, ptr + len); },",
+        "    f32View: (ptr: number, len: number) => { _resync(); return _f32.subarray(ptr, ptr + len); },",
+        "    f64View: (ptr: number, len: number) => { _resync(); return _f64.subarray(ptr, ptr + len); },",
         "  };",
         "}",
         "",
