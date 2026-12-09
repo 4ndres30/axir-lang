@@ -5,7 +5,7 @@
 //! mutables, inmutabilidad de `set`/`store` y chequeo de tipos de expresiones.
 //! Cero dependencias externas. Solo stdlib de Rust.
 
-use crate::ast::{Diagnostic, FnIr, ModuleIr, NxType, Span, SExpr};
+use crate::ast::{Diagnostic, FnIr, ModuleIr, NxType, ParamIr, Span, SExpr};
 
 /// Codigo de error: simbolo duplicado (struct/union/fn/param/campo/variante).
 const E_DUP_SYMBOL: &str = "E_DUP_SYMBOL";
@@ -161,6 +161,28 @@ fn check_function(ctx: &mut VerifyCtx, f: &FnIr) {
             if let NxType::Buf(_) = &ty {
                 ctx.declare_mut_buf(&p.name);
             }
+        }
+    }
+    // f) No-aliasing: un parametro `mut (buf ...)` junto a otro `ref`/`mut`
+    // (buf ...) en la misma fn. Se aplica cuando hay exactamente 2 parametros
+    // de buffer (caso claro de posible mismo buffer pasado a dos posiciones).
+    let buf_params: Vec<&ParamIr> = f.params.iter().filter(|p| matches!(&p.ty, NxType::Buf(_))).collect();
+    if buf_params.len() == 2 {
+        let p0 = &buf_params[0];
+        let p1 = &buf_params[1];
+        let m0 = p0.mode.as_str();
+        let m1 = p1.mode.as_str();
+        let alias = (m0 == "mut" && (m1 == "ref" || m1 == "mut"))
+            || (m1 == "mut" && (m0 == "ref" || m0 == "mut"));
+        if alias {
+            ctx.push_error(
+                E_ALIAS_MUT_BUF,
+                format!(
+                    "Alias de buffer mut entre parametros '{}' y '{}' en '{}'",
+                    p0.name, p1.name, f.name
+                ),
+                &p0.span,
+            );
         }
     }
 
