@@ -62,7 +62,7 @@ impl ClbinCache {
     pub fn cache_key(kernel_src: &str, build_opts: &str, device: &str) -> String {
         let mut hash: [u8; 16] = [0; 16];
         // FNV-1a offset basis (128 bits): 144066263297769765546547376463644525639050309681
-        let mut basis: [u8; 16] = [
+        let basis: [u8; 16] = [
             0x6b, 0x85, 0x1e, 0x37, 0x0b, 0x36, 0x04, 0x9c,
             0x3f, 0x7a, 0x1d, 0x0e, 0x7c, 0x13, 0x67, 0xf1,
         ];

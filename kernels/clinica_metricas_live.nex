@@ -38,7 +38,7 @@
       (when (< rem 1e-16)
         (set rem (* rem 1e16))
         (set est (* est 1e-8))))
-    (for _iter 0 40
+    (for _iter 0 12
       (set est (* 0.5 (+ est (/ x est)))))
     (ret est))
 

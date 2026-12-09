@@ -23,9 +23,9 @@
       (when (and ok_nivel ok_area)
         (var acc f32 (f32 0.0))
         (when (> dim 0)
-          (let base i32 (* (i32 i) (i32 dim)))
+          (let base i64 (* i dim))
           (for d 0 dim
-            (let idx i32 (+ base (i32 d)))
+            (let idx i64 (+ base d))
             (let c_raw f32 (load corpus idx))
             (let q_raw f32 (load query d))
             (let c_ok bool (and (>= c_raw (f32 -1e18)) (<= c_raw (f32 1e18))))

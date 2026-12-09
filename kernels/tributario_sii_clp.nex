@@ -48,9 +48,10 @@
   (export-fn liquidar_lote_bhe_soa @par
     ((lote mut (buf LoteBheSoA)) (n val i64) (tasa_bps val i64)) i64
     (intent "Calcula retención y líquido de N boletas en paralelo (N >= 4096) y devuelve el total líquido CLP")
+    (let tasa_ok bool (and (> tasa_bps 0) (< tasa_bps 10000)))
     (par-for i 0 n
       (let b_raw i64 (field lote i bruto))
-      (let ok bool (and (and (> b_raw 0) (<= b_raw 900000000000000)) (and (> tasa_bps 0) (< tasa_bps 10000))))
+      (let ok bool (and tasa_ok (and (> b_raw 0) (<= b_raw 900000000000000))))
       (let b i64 (if ok b_raw 0))
       (let t i64 (if ok tasa_bps 0))
       (let r i64 (if ok (/ (+ (* b t) 5000) 10000) 0))
