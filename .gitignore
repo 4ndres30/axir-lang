@@ -1,11 +1,15 @@
 __pycache__/
+.cache/
 *.py[cod]
 build*/
+build_test_*
 dist/
 *.dll
 *.so
 *.dylib
 *.o
+*.clbin
+*.wasm
 *.exe
 .axir_*/
 *.axir.sig

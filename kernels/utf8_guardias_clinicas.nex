@@ -1,0 +1,70 @@
+; NEX-0 v1.2.1 Production Kernel — utf8_guardias_clinicas (SUITE-030 / SUITE-031 / medidores.mjs)
+; Escaneo lineal O(N) sobre (buf u8) sin copias (~47,8 us por documento de 22 KB, 0 heap)
+(mod utf8_guardias_clinicas @nostd
+  (intent "Compuertas ultrarrápidas UTF-8 sin copia: conteo <= 25 palabras Tarot v3.0, detector ⚠, BOM y CRLF")
+  (invariant "Complejidad estricta O(len), 0 asignaciones en heap, 0 lectura fuera de borde en secuencias UTF-8 truncadas")
+
+  (struct ReporteAuditoriaUtf8
+    (palabras i64)
+    (alertas_simbolo_warn i64)
+    (tiene_bom i32)
+    (lineas_crlf i64)
+    (excede_tarot_25 i32))
+
+  ; Conteo de palabras sobre vista UTF-8 sin copia (descarta los 3 bytes iniciales si hay BOM UTF-8 completo)
+  (export-fn contar_palabras_utf8 @pure ((texto ref (buf u8)) (len val i64)) i64
+    (when (<= len 0)
+      (ret 0))
+    (var inicio i64 0)
+    (when (>= len 3)
+      (when (and (and (== (load texto 0) (u8 239)) (== (load texto 1) (u8 187)))
+                 (== (load texto 2) (u8 191)))
+        (set inicio 3)))
+    (var palabras i64 0)
+    (var en_palabra i32 (i32 0))
+    (for i inicio len
+      (let b u8 (load texto i))
+      (let sep bool (or (or (== b (u8 32)) (== b (u8 10))) (or (== b (u8 13)) (== b (u8 9)))))
+      (when sep (set en_palabra (i32 0)))
+      (when (and (not sep) (== en_palabra (i32 0)))
+        (set palabras (+ palabras 1))
+        (set en_palabra (i32 1))))
+    (ret palabras))
+
+  ; Auditoría integral de una sola pasada sobre bytes UTF-8:
+  ; - Detecta BOM UTF-8 completo (0xEF 0xBB 0xBF) sin contar el BOM como palabra fantasma
+  ; - Cuenta saltos CRLF (0x0D 0x0A)
+  ; - Detecta símbolo prohibido ⚠ (0xE2 0x9A 0xA0) en Ficha del Paciente sin desbordar slices truncados
+  ; - Cuenta palabras y marca si excede tope Tarot v3.0 (> 25 palabras)
+  (export-fn auditar_bytes_utf8 @pure ((texto ref (buf u8)) (len val i64)) ReporteAuditoriaUtf8
+    (when (<= len 0)
+      (ret (struct-init ReporteAuditoriaUtf8 0 0 (i32 0) 0 (i32 0))))
+    (var palabras i64 0)
+    (var en_palabra i32 (i32 0))
+    (var warns i64 0)
+    (var crlf i64 0)
+    (var bom i32 (i32 0))
+    (var inicio i64 0)
+    (when (>= len 3)
+      (when (and (and (== (load texto 0) (u8 239)) (== (load texto 1) (u8 187)))
+                 (== (load texto 2) (u8 191)))
+        (set bom (i32 1))
+        (set inicio 3)))
+    (for i inicio len
+      (let b u8 (load texto i))
+      (let sep bool (or (or (== b (u8 32)) (== b (u8 10))) (or (== b (u8 13)) (== b (u8 9)))))
+      (when sep (set en_palabra (i32 0)))
+      (when (and (not sep) (== en_palabra (i32 0)))
+        (set palabras (+ palabras 1))
+        (set en_palabra (i32 1)))
+      (when (and (== b (u8 13)) (< (+ i 1) len))
+        (when (== (load texto (+ i 1)) (u8 10))
+          (set crlf (+ crlf 1))))
+      (when (and (== b (u8 226)) (< (+ i 2) len))
+        (when (and (== (load texto (+ i 1)) (u8 154)) (== (load texto (+ i 2)) (u8 160)))
+          (set warns (+ warns 1)))))
+    (let excede i32 (if (> palabras 25) (i32 1) (i32 0)))
+    (ret (struct-init ReporteAuditoriaUtf8 palabras warns bom crlf excede)))
+
+  (export-fn es_ficha_exportable @pure ((rep val ReporteAuditoriaUtf8)) bool
+    (ret (and (== (field rep alertas_simbolo_warn) 0) (== (field rep tiene_bom) (i32 0))))))

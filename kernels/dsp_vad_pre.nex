@@ -1,0 +1,78 @@
+; NEX-0 v1.2.1 Production Kernel — dsp_vad_pre (SUITE-029 / SUITE-036 / SUITE-037)
+; Regla empírica validada: @pure 1 hilo para N < 4096 (~2,49 us por trama de 30 ms @ 16 kHz)
+; Comparte exactamente la misma fuente entre Tauri Windows (.dll) y Android/Web (.wasm AudioWorklet)
+(mod dsp_vad_pre @nostd
+  (intent "Pre-filtro acústico tiempo real RMS^2 + ZCR y máquina de estados VAD con histéresis 0.52 / 0.35")
+  (invariant "N = 480 muestras (30 ms @ 16 kHz) en @pure < 5 us; 0 asignaciones en heap; inmune a muestras NaN/Inf")
+
+  (struct MetricasTramaVad
+    (rms_sq f32)
+    (zcr f32)
+    (pico_abs f32)
+    (es_silencio_puro i32))
+
+  ; Máquina de estados explícita sin sopa de booleanos:
+  ; payload = contador de tramas consecutivas en el estado actual (30 ms/trama)
+  (union EstadoVad
+    (Silencio i32)
+    (PreRoll i32)
+    (VozActiva i32)
+    (ColaSilencio i32))
+
+  ; Evalúa una trama de 30 ms (480 muestras f32) en @pure 1 hilo (58x más rápido que @par para N=480)
+  (export-fn evaluar_trama_vad @pure
+    ((muestras ref (buf f32)) (n val i64) (piso_energia val f32)) MetricasTramaVad
+    (intent "Calcula energía media (RMS^2), tasa de cruces por cero (ZCR) y pico absoluto saneando muestras corruptas")
+    (when (<= n 0)
+      (ret (struct-init MetricasTramaVad (f32 0.0) (f32 0.0) (f32 0.0) (i32 1))))
+    (var acc_e f32 (f32 0.0))
+    (var pico f32 (f32 0.0))
+    (var cruces i64 0)
+    (var prev f32 (f32 0.0))
+    (for i 0 n
+      (let cruda f32 (load muestras i))
+      (let ok_s bool (and (>= cruda (f32 -1e18)) (<= cruda (f32 1e18))))
+      (let s f32 (if ok_s cruda (f32 0.0)))
+      (let abs_s f32 (if (< s (f32 0.0)) (- (f32 0.0) s) s))
+      (set acc_e (fma s s acc_e))
+      (when (> abs_s pico)
+        (set pico abs_s))
+      (when (> i 0)
+        (let cambio bool (or (and (>= prev (f32 0.0)) (< s (f32 0.0)))
+                             (and (< prev (f32 0.0)) (>= s (f32 0.0)))))
+        (when cambio
+          (set cruces (+ cruces 1))))
+      (set prev s))
+    (let inv_n f32 (/ (f32 1.0) (f32 n)))
+    (let rms_sq f32 (* acc_e inv_n))
+    (let zcr f32 (* (f32 cruces) inv_n))
+    (let ok_piso bool (and (>= piso_energia (f32 0.0)) (<= piso_energia (f32 1e36))))
+    (let sil i32 (if ok_piso (if (<= rms_sq piso_energia) (i32 1) (i32 0)) (i32 0)))
+    (ret (struct-init MetricasTramaVad rms_sq zcr pico sil)))
+
+  ; Transición determinista con histéresis (p_voz >= 0.52 abre; < 0.35 durante 22 tramas ~650 ms cierra)
+  (export-fn transicionar_vad @pure
+    ((actual val EstadoVad) (p_voz val f32) (tramas_preroll val i32) (tramas_cola_max val i32)) EstadoVad
+    (intent "Aplica histéresis 0.52/0.35 con pre-roll 240 ms y cola de silencio 650 ms")
+    (let ok_p bool (and (>= p_voz (f32 0.0)) (<= p_voz (f32 1e6))))
+    (let p_limpia f32 (if ok_p p_voz (f32 0.0)))
+    (let abre bool (>= p_limpia (f32 0.52)))
+    (let baja bool (< p_limpia (f32 0.35)))
+    (match actual
+      (Silencio cnt
+        (when abre (ret (union-init EstadoVad PreRoll (i32 1))))
+        (ret (union-init EstadoVad Silencio (+ cnt (i32 1)))))
+      (PreRoll cnt
+        (when baja (ret (union-init EstadoVad Silencio (i32 0))))
+        (when (>= (+ cnt (i32 1)) tramas_preroll) (ret (union-init EstadoVad VozActiva (i32 1))))
+        (ret (union-init EstadoVad PreRoll (+ cnt (i32 1)))))
+      (VozActiva cnt
+        (when baja (ret (union-init EstadoVad ColaSilencio (i32 1))))
+        (ret (union-init EstadoVad VozActiva (+ cnt (i32 1)))))
+      (ColaSilencio cnt
+        (when abre (ret (union-init EstadoVad VozActiva (i32 1))))
+        (when (>= (+ cnt (i32 1)) tramas_cola_max) (ret (union-init EstadoVad Silencio (i32 0))))
+        (ret (union-init EstadoVad ColaSilencio (+ cnt (i32 1)))))))
+
+  (export-fn crear_estado_vad_silencio @pure () EstadoVad
+    (ret (union-init EstadoVad Silencio (i32 0)))))

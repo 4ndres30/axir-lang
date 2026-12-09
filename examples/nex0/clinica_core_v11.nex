@@ -1,0 +1,68 @@
+; NEX-0 v1.1 Unified Flagship Module (NEX-0 v1.0 + AXIR v0.7)
+; Combina: SII Ley 21.133 exacto (i64), Unión Discriminada + match exhaustivo,
+; vista UTF-8 sin copia (buf u8) + operadores and/or/not/%, y @soa SIMD + GPU
+(mod clinica_core_v11 @nostd
+  (intent "Núcleo unificado NEX-0 v1.1 para terapeutas-australes-suite: SII exacto, EstadoPago, conteo UTF-8 y DSP @soa")
+  (invariant "Cero heap, -ffreestanding puro, paridad C-ABI entre Python, Node/TS (koffi), Rust (Tauri v2) y WASM")
+
+  (struct LiquidacionBhe
+    (bruto i64)
+    (retencion i64)
+    (liquido i64))
+
+  (union EstadoPago
+    (Pendiente i64)
+    (Aprobado i64)
+    (Rechazado i32))
+
+  (struct-soa AudioFrameSoA
+    (muestra f32)
+    (peso f32))
+
+  ; 1. Cálculo exacto SII Ley 21.133 (ej. tasa_bps = 1525 para 15.25%, ROUND_HALF_UP)
+  (export-fn calcular_bhe_sii @pure ((bruto val i64) (tasa_bps val i64)) LiquidacionBhe
+    (intent "Retención y líquido exacto en CLP sin error IEEE-754")
+    (invariant "bruto == retencion + liquido")
+    (let retencion i64 (/ (+ (* bruto tasa_bps) 5000) 10000))
+    (let liquido i64 (- bruto retencion))
+    (ret (struct-init LiquidacionBhe bruto retencion liquido)))
+
+  ; 2. Dígito verificador auxiliar (usa operador % de AXIR v0.7)
+  (export-fn rut_mod11_resto @pure ((cuerpo val i64)) i64
+    (ret (% cuerpo 11)))
+
+  ; 3. Conteo de palabras UTF-8 sin copias (compuerta Tarot v3.0 <= 25 palabras)
+  (export-fn contar_palabras_utf8 @pure ((texto ref (buf u8)) (len val i64)) i64
+    (intent "Cuenta palabras separadas por espacio/tab/salto en O(len) con 0 bytes en heap")
+    (var palabras i64 0)
+    (var en_palabra i32 (i32 0))
+    (for i 0 len
+      (let b u8 (load texto i))
+      (let sep bool (or (or (== b (u8 32)) (== b (u8 10))) (or (== b (u8 13)) (== b (u8 9)))))
+      (when sep
+        (set en_palabra (i32 0)))
+      (when (and (not sep) (== en_palabra (i32 0)))
+        (set palabras (+ palabras 1))
+        (set en_palabra (i32 1))))
+    (ret palabras))
+
+  ; 4. Evaluación exhaustiva sobre unión discriminada (cero sopa de booleanos)
+  (export-fn monto_cobrado_estado @pure ((estado val EstadoPago)) i64
+    (match estado
+      (Pendiente _id (ret 0))
+      (Aprobado monto (ret monto))
+      (Rechazado _cod (ret 0))))
+
+  (export-fn crear_pago_aprobado @pure ((monto val i64)) EstadoPago
+    (ret (union-init EstadoPago Aprobado monto)))
+
+  ; 5. Pre-filtro acústico @par + @soa alineado 32B (CPU AVX2 + OpenCL GPU + WASM)
+  (export-fn prefiltrar_audio_soa @par ((buf_a mut (buf AudioFrameSoA)) (n val i64) (ganancia val f32)) f64
+    (par-for i 0 n
+      (let m f32 (* (field buf_a i muestra) ganancia))
+      (set-field buf_a i muestra m))
+    (var acc f64 0.0)
+    (reduce-sum acc i 0 n
+      (let s f64 (f64 (field buf_a i muestra)))
+      (* s s))
+    (ret (if (> n 0) (/ acc (f64 n)) 0.0))))

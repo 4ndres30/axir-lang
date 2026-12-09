@@ -1,0 +1,136 @@
+; NEX-0 v1.2.1 Production Kernel — clinica_metricas_live (SUITE-029 / SUITE-032)
+; Regla física: @pure 1 hilo para escalares/deltas Voz Live (< 5 us) y Pearson; @par solo en lotes masivos N >= 4096.
+(mod clinica_metricas_live @nostd
+  (intent "Motor determinista @nostd de métricas radiestésicas Voz Live (<15 ms), saltos >=25 pp y correlación Pearson longitudinal")
+  (invariant "Validación estricta de escalas finitas (0=porcentaje 0..100, 1=und 0..1e15, 2=libre -1e15..1e15), @par solo N >= 4096 y cero asignaciones en heap")
+
+  (struct ResultadoMedicionLive
+    (es_valida bool)
+    (delta f64)
+    (abs_delta f64)
+    (salto_brusco_25pp bool))
+
+  (struct-soa LoteMedicionLive
+    (actual f64)
+    (previo f64)
+    (escala i32)
+    (tiene_previo i32)
+    (delta f64)
+    (abs_delta f64)
+    (salto_brusco i32)
+    (es_valida i32))
+
+  (fn valor_abs_f64 @pure ((x val f64)) f64
+    (intent "Valor absoluto IEEE-754 sin depender de libm")
+    (ret (if (< x 0.0) (- 0.0 x) x)))
+
+  (export-fn raiz_cuadrada_f64 @pure ((x val f64)) f64
+    (intent "Raíz cuadrada determinista Newton-Raphson @nostd con pre-escalado en todo el rango normal IEEE-754")
+    (invariant "Resultado >= 0.0 con convergencia IEEE-754 de 53 bits en (0.0, 1e300]; retorna 0.0 fuera de dominio")
+    (when (not (and (> x 0.0) (<= x 1e300)))
+      (ret 0.0))
+    (var est f64 1.0)
+    (var rem f64 x)
+    (for _esc 0 20
+      (when (> rem 1e16)
+        (set rem (* rem 1e-16))
+        (set est (* est 1e8)))
+      (when (< rem 1e-16)
+        (set rem (* rem 1e16))
+        (set est (* est 1e-8))))
+    (for _iter 0 40
+      (set est (* 0.5 (+ est (/ x est)))))
+    (ret est))
+
+  (export-fn evaluar_medicion_live @pure
+    ((valor_actual val f64) (valor_previo val f64) (escala val i32) (tiene_previo val bool)) ResultadoMedicionLive
+    (intent "Evalúa medición individual en Voz Live (<5 us): valida rango finito, calcula delta y detecta salto >=25 pp")
+    (invariant "salto_brusco_25pp solo se activa en escala porcentaje (0) con medición previa válida y |delta| >= 25.0")
+    (let ok_pct bool (and (>= valor_actual 0.0) (<= valor_actual 100.0)))
+    (let ok_und bool (and (>= valor_actual 0.0) (<= valor_actual 1e15)))
+    (let ok_lib bool (and (>= valor_actual -1e15) (<= valor_actual 1e15)))
+    (let ok_prev bool (if tiene_previo (and (>= valor_previo -1e15) (<= valor_previo 1e15)) true))
+    (let ok_esc bool
+      (if (== escala (i32 0))
+        ok_pct
+        (if (== escala (i32 1))
+          ok_und
+          (if (== escala (i32 2)) ok_lib false))))
+    (let es_valida bool (and ok_esc ok_prev))
+    (when (not es_valida)
+      (ret (struct-init ResultadoMedicionLive false 0.0 0.0 false)))
+    (let delta f64 (if tiene_previo (- valor_actual valor_previo) 0.0))
+    (let abs_d f64 (call valor_abs_f64 delta))
+    (let salto bool (and (and (== escala (i32 0)) tiene_previo) (>= abs_d 25.0)))
+    (ret (struct-init ResultadoMedicionLive true delta abs_d salto)))
+
+  ; Variante @par reservada para series históricas multi-caso con N >= 4096 (bajo N < 4096 usar bucle @pure)
+  (export-fn evaluar_lote_mediciones_soa @par ((lote mut (buf LoteMedicionLive)) (n val i64)) void
+    (intent "Evalúa en paralelo SIMD/OpenCL series masivas (N >= 4096) de mediciones radiestésicas sobre @soa")
+    (invariant "Paridad exacta elemento a elemento con evaluar_medicion_live")
+    (par-for i 0 n
+      (let act f64 (field lote i actual))
+      (let prev f64 (field lote i previo))
+      (let esc i32 (field lote i escala))
+      (let has_p i32 (field lote i tiene_previo))
+      (let v_pct i32 (if (>= act 0.0) (if (<= act 100.0) (i32 1) (i32 0)) (i32 0)))
+      (let v_und i32 (if (>= act 0.0) (if (<= act 1e15) (i32 1) (i32 0)) (i32 0)))
+      (let v_lib i32 (if (>= act -1e15) (if (<= act 1e15) (i32 1) (i32 0)) (i32 0)))
+      (let v_prev i32 (if (== has_p (i32 1)) (if (>= prev -1e15) (if (<= prev 1e15) (i32 1) (i32 0)) (i32 0)) (i32 1)))
+      (let v_esc i32
+        (if (== esc (i32 0))
+          v_pct
+          (if (== esc (i32 1))
+            v_und
+            (if (== esc (i32 2)) v_lib (i32 0)))))
+      (let valida i32 (if (== v_esc (i32 1)) v_prev (i32 0)))
+      (let d_raw f64 (if (== has_p (i32 1)) (- act prev) 0.0))
+      (let delta f64 (if (== valida (i32 1)) d_raw 0.0))
+      (let abs_d f64 (if (< delta 0.0) (- 0.0 delta) delta))
+      (let salto i32
+        (if (== valida (i32 1))
+          (if (== esc (i32 0))
+            (if (== has_p (i32 1))
+              (if (>= abs_d 25.0) (i32 1) (i32 0))
+              (i32 0))
+            (i32 0))
+          (i32 0)))
+      (set-field lote i es_valida valida)
+      (set-field lote i delta delta)
+      (set-field lote i abs_delta abs_d)
+      (set-field lote i salto_brusco salto)))
+
+  (export-fn correlacion_pearson_series @pure ((serie_x ref (buf f64)) (serie_y ref (buf f64)) (n val i64)) f64
+    (intent "Calcula coeficiente de correlación lineal de Pearson r en [-1.0, 1.0] entre curvas de Ejes/Chakras y Arcanos")
+    (invariant "Retorna 0.0 ante varianza degenerada, entradas no finitas o n < 2; acotado en [-1.0, 1.0]")
+    (when (< n 2)
+      (ret 0.0))
+    (var sum_x f64 0.0)
+    (var sum_y f64 0.0)
+    (for i 0 n
+      (let vx f64 (load serie_x i))
+      (let vy f64 (load serie_y i))
+      (when (not (and (and (>= vx -1e70) (<= vx 1e70)) (and (>= vy -1e70) (<= vy 1e70))))
+        (ret 0.0))
+      (set sum_x (+ sum_x vx))
+      (set sum_y (+ sum_y vy)))
+    (let inv_n f64 (/ 1.0 (f64 n)))
+    (let med_x f64 (* sum_x inv_n))
+    (let med_y f64 (* sum_y inv_n))
+    (var cov f64 0.0)
+    (var var_x f64 0.0)
+    (var var_y f64 0.0)
+    (for j 0 n
+      (let dx f64 (- (load serie_x j) med_x))
+      (let dy f64 (- (load serie_y j) med_y))
+      (set cov (fma dx dy cov))
+      (set var_x (fma dx dx var_x))
+      (set var_y (fma dy dy var_y)))
+    (let prod_var f64 (* var_x var_y))
+    (when (not (> prod_var 1e-24))
+      (ret 0.0))
+    (let denom f64 (call raiz_cuadrada_f64 prod_var))
+    (when (<= denom 0.0)
+      (ret 0.0))
+    (let r_crudo f64 (/ cov denom))
+    (ret (max -1.0 (min 1.0 r_crudo)))))
