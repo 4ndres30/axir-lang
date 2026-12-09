@@ -24,12 +24,22 @@ import nex0_opencl_rt as ocl_rt
 
 CL_TYPES: Dict[str, str] = {
     "u8": "uchar",
+    "i8": "char",
     "i32": "int",
     "i64": "long",
+    "u16": "ushort",
+    "u32": "uint",
+    "f16": "half",
     "f32": "float",
     "f64": "double",
     "bool": "int",
     "void": "void",
+}
+
+PRECISION_PROFILES: Dict[str, str] = {
+    "strict": "",
+    "balanced": "-cl-mad-enable -cl-no-signed-zeros -cl-denorms-are-zero",
+    "fast": "-cl-fast-relaxed-math -cl-mad-enable -cl-denorms-are-zero",
 }
 
 emit_float4_soa_cosine_kernel = ocl_rt.build_float4_soa_cosine_kernel
@@ -60,6 +70,12 @@ class OpenCLBackend:
 
     def __init__(self, pv: core.ProjectVerifier) -> None:
         self.pv = pv
+        self.precision_profile: str = "strict"
+        self.reqd_wg_size: int = 256
+
+    @property
+    def build_options(self) -> str:
+        return PRECISION_PROFILES.get(self.precision_profile, "")
 
     def _is_soa_param(self, sig: core.FnSig, var_name: str) -> Optional[core.StructDef]:
         for p in sig.params:
@@ -79,6 +95,20 @@ class OpenCLBackend:
                 if any(fty == "f64" for _, fty in self.pv.all_structs[p.ty.elem].fields):
                     return True
         return any(_ast_contains_type(st, "f64") for st in sig.body)
+
+    def _operand_is_i8_u8(self, node: Any, sig: core.FnSig, env: Dict[str, str]) -> bool:
+        """True when the OpenCL type of `node` would be uchar/char (u8/i8)."""
+        if isinstance(node, core.Atom):
+            if node.kind == "SYM":
+                return env.get(str(node.val), "") in ("u8", "i8")
+            return False
+        if isinstance(node, core.SList) and node.items:
+            op = str(node.items[0].val)
+            if op in ("u8", "i8") and len(node.items) >= 2:
+                return True
+            if op == "load" and len(node.items) >= 2:
+                return env.get(f"@buf:{node.items[1].val}", "") in ("u8", "i8")
+        return False
 
     def _infer_is_float(self, node: Any, sig: core.FnSig, env: Dict[str, str]) -> bool:
         if isinstance(node, core.Atom):
@@ -153,8 +183,13 @@ class OpenCLBackend:
             a_expr = self.emit_expr(node.items[1], sig, local_env, prefer_f64)
             b_expr = self.emit_expr(node.items[2], sig, local_env, prefer_f64)
             is_fl = self._infer_is_float(node.items[1], sig, local_env) or self._infer_is_float(node.items[2], sig, local_env)
-            fn_cl = f"f{op}" if is_fl else op
-            return f"{fn_cl}({a_expr}, {b_expr})"
+            if is_fl:
+                return f"f{op}({a_expr}, {b_expr})"
+            # OpenCL rejects max(uchar, int) / min(uchar, int): when an operand is
+            # u8/i8, cast both operands explicitly to the common integer type (int).
+            if self._operand_is_i8_u8(node.items[1], sig, local_env) or self._operand_is_i8_u8(node.items[2], sig, local_env):
+                return f"{op}((int)({a_expr}), (int)({b_expr}))"
+            return f"{op}({a_expr}, {b_expr})"
         if op == "fma" and len(node.items) >= 4:
             return (
                 f"fma({self.emit_expr(node.items[1], sig, local_env, prefer_f64)}, "
@@ -195,12 +230,13 @@ class OpenCLBackend:
             raw_vname = str(node.items[1].val)
             vname = core.c_ident(raw_vname)
             nex_ty = str(node.items[2].val)
-            local_env[raw_vname] = nex_ty
             cl_ty = CL_TYPES.get(nex_ty, "float")
             qual = "const " if op == "let" else ""
-            lines.append(
-                f"{pad}{qual}{cl_ty} {vname} = {self.emit_expr(node.items[3], sig, local_env, prefer_f64=(nex_ty == 'f64'))};"
-            )
+            # Compile the initializer BEFORE registering the binding so the
+            # RHS cannot see the (shadowing/corrupt) local_env[raw_vname] entry.
+            init_expr = self.emit_expr(node.items[3], sig, local_env, prefer_f64=(nex_ty == 'f64'))
+            local_env[raw_vname] = nex_ty
+            lines.append(f"{pad}{qual}{cl_ty} {vname} = {init_expr};")
         elif op == "set" and len(node.items) >= 3:
             raw_vname = str(node.items[1].val)
             nex_ty = local_env.get(raw_vname, "")
@@ -244,11 +280,13 @@ class OpenCLBackend:
             fvar = core.c_ident(raw_fvar)
             fstart = self.emit_expr(node.items[2], sig, local_env)
             fend = self.emit_expr(node.items[3], sig, local_env)
-            unroll = (
-                "#pragma unroll 16"
-                if (isinstance(node.items[3], core.Atom) and node.items[3].kind == "INT")
-                else "#pragma unroll 8"
+            nested = any(
+                isinstance(st, core.SList) and st.items and str(st.items[0].val) == "for"
+                for st in node.items[4:]
             )
+            # Presupuesto seguro de unroll para Turing SM 7.5: 4 en bucles
+            # anidados (evita register spilling), 8 en bucles simples.
+            unroll = "#pragma unroll 4" if nested else "#pragma unroll 8"
             lines.append(f"{pad}{unroll}")
             lines.append(f"{pad}for (int {fvar} = (int)({fstart}); {fvar} < (int)({fend}); ++{fvar}) {{")
             loop_env = dict(local_env)
@@ -344,6 +382,9 @@ class OpenCLBackend:
                     "buf_count": len(buf_params),
                     "scalar_params": scalar_params,
                     "uses_fp64": fn_uses_fp64,
+                    "precision_profile": self.precision_profile,
+                    "build_options": self.build_options,
+                    "reqd_wg_size": self.reqd_wg_size,
                 })
 
         header = ["/* Generated by NEX-0 v1.2 OpenCL GPU Backend (NVIDIA Turing / AMD / Intel) */"]
@@ -353,3 +394,102 @@ class OpenCLBackend:
             header.append("#endif")
         header.append("")
         return "\n".join(header + kernel_blocks), kernels_meta
+
+
+def build_half4_soa_cosine_kernel(dim: int, wg_size: int = 256, unroll: int = 4) -> str:
+    """
+    Turing SM 7.5 high-density/bandwidth cosine kernel using half4 SoA.
+    - Loads corpus with `vload_half4` (128-bit coalesced, 4 docs per load).
+    - Accumulates in `float4` with `fma`; query cached in `__local float sq[dim]`.
+    - `__attribute__((reqd_work_group_size(wg_size, 1, 1)))`.
+    - ~50% GDDR5 traffic vs f32 (half precision).
+    """
+    dim_i = int(dim)
+    if dim_i <= 0:
+        raise ValueError(f"Invalid embedding dimension: {dim}")
+    wg = max(1, int(wg_size))
+    unroll_i = max(1, int(unroll))
+    return f"""
+#define NEX0_HALF4_DIM {dim_i}
+__attribute__((reqd_work_group_size({wg}, 1, 1)))
+__kernel void half4_soa_cosine(
+    __global const half* restrict corpus,
+    __global const float* restrict query,
+    __global float4* restrict scores,
+    const int n_vec4
+) {{
+    __local float sq[NEX0_HALF4_DIM];
+    const int lid = (int)get_local_id(0);
+    const int lsz = (int)get_local_size(0);
+    for (int k = lid; k < NEX0_HALF4_DIM; k += lsz) {{
+        sq[k] = query[k];
+    }}
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const int tid = (int)get_global_id(0);
+    if (tid >= n_vec4) return;
+
+    float4 acc = (float4)(0.0f);
+    #pragma unroll {unroll_i}
+    for (int d = 0; d < NEX0_HALF4_DIM; ++d) {{
+        half4 h4 = vload_half4((size_t)(((size_t)d * (size_t)n_vec4 + (size_t)tid) * 4), corpus);
+        acc = fma(convert_float4(h4), (float4)(sq[d]), acc);
+    }}
+    scores[tid] = acc;
+}}
+"""
+
+
+def build_char4_soa_i8_cosine_kernel(dim: int, wg_size: int = 256, unroll: int = 4) -> str:
+    """
+    Turing SM 7.5 ultra-high-density cosine kernel using char4 (i8) SoA.
+    - Loads corpus with `vload_char4` (128-bit coalesced, 4 docs per load).
+    - Accumulates the dot product in pure `int4` inside the loop (no float math).
+    - Applies `convert_float4(acc) * (scale_corpus * scale_query)` a UNICA vez
+      fuera del bucle.
+    - Query cached in `__local char sq[dim]`.
+    - `__attribute__((reqd_work_group_size(wg_size, 1, 1)))`.
+    - ~75% GDDR5 traffic vs f32 (int8 precision).
+    """
+    dim_i = int(dim)
+    if dim_i <= 0:
+        raise ValueError(f"Invalid embedding dimension: {dim}")
+    wg = max(1, int(wg_size))
+    unroll_i = max(1, int(unroll))
+    return f"""
+#define NEX0_CHAR4_DIM {dim_i}
+__attribute__((reqd_work_group_size({wg}, 1, 1)))
+__kernel void char4_soa_i8_cosine(
+    __global const char* restrict corpus,
+    __global const char* restrict query,
+    __global float4* restrict scores,
+    const float scale_corpus,
+    const float scale_query,
+    const int n_vec4
+) {{
+    __local char sq[NEX0_CHAR4_DIM];
+    const int lid = (int)get_local_id(0);
+    const int lsz = (int)get_local_size(0);
+    for (int k = lid; k < NEX0_CHAR4_DIM; k += lsz) {{
+        sq[k] = query[k];
+    }}
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const int tid = (int)get_global_id(0);
+    if (tid >= n_vec4) return;
+
+    int4 acc = (int4)(0, 0, 0, 0);
+    #pragma unroll {unroll_i}
+    for (int d = 0; d < NEX0_CHAR4_DIM; ++d) {{
+        char4 c4 = vload_char4((size_t)(((size_t)d * (size_t)n_vec4 + (size_t)tid) * 4), corpus);
+        acc = (int4)(
+            acc.x + (int)c4.x * (int)sq[d],
+            acc.y + (int)c4.y * (int)sq[d],
+            acc.z + (int)c4.z * (int)sq[d],
+            acc.w + (int)c4.w * (int)sq[d]
+        );
+    }}
+    const float combined = scale_corpus * scale_query;
+    scores[tid] = convert_float4(acc) * (float4)(combined);
+}}
+"""
