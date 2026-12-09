@@ -120,7 +120,6 @@ impl<'a> Lexer<'a> {
 
     fn advance(&mut self) {
         let ch = self.chars[self.i];
-        self.byte_starts[self.i]; // no-op, kept for clarity
         self.i += 1;
         if ch == '\n' {
             self.line += 1;
@@ -249,14 +248,13 @@ impl<'a> Lexer<'a> {
         }
 
         // Float: empieza por digito o por . / - / + seguido de digito o punto; contiene '.' o 'e'
-        if is_float_candidate(&raw) {
-            if let Ok(v) = raw.parse::<f64>() {
+        if is_float_candidate(&raw)
+            && let Ok(v) = raw.parse::<f64>() {
                 return Ok(Token {
                     kind: TokenKind::Float(v),
                     span: Span { line, col, start, end: end_byte },
                 });
             }
-        }
 
         // Booleanos
         if raw == "true" {
@@ -353,7 +351,7 @@ mod tests {
 
     #[test]
     fn lex_ints_and_floats() {
-        let r = lex("(-42 +3 3.14 1e10 .5 -.5)").unwrap();
+        let r = lex("(-42 +3 2.5 1e10 .5 -.5)").unwrap();
         let mut ints = Vec::new();
         let mut floats = Vec::new();
         for t in &r.tokens {
@@ -364,7 +362,7 @@ mod tests {
             }
         }
         assert_eq!(ints, vec![-42, 3]);
-        assert!(floats.iter().any(|v| (v - 3.14).abs() < f64::EPSILON));
+        assert!(floats.iter().any(|v| (v - 2.5).abs() < f64::EPSILON));
         assert!(floats.iter().any(|v| (v - 1e10).abs() < f64::EPSILON));
         assert!(floats.iter().any(|v| (v - 0.5).abs() < f64::EPSILON));
         assert!(floats.iter().any(|v| (v - -0.5).abs() < f64::EPSILON));

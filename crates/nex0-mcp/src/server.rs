@@ -223,6 +223,7 @@ impl McpServer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn call_nex0_emit_opencl_and_abi(
         &self,
         source: &str,
@@ -289,7 +290,7 @@ impl McpServer {
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             let path = entry.path();
-            if path.extension().map_or(false, |ext| ext == "nex") {
+            if path.extension().is_some_and(|ext| ext == "nex") {
                 if let Ok(src) = fs::read_to_string(&path) {
                     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("mod");
                     if let Ok(m) = parse_module(&src, stem) {
@@ -344,6 +345,12 @@ impl McpServer {
             ("ok".to_string(), JsonValue::Bool(false)),
             ("diagnostics".to_string(), JsonValue::Arr(arr)),
         ])
+    }
+}
+
+impl Default for McpServer {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
