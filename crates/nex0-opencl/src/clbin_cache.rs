@@ -8,11 +8,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::{fs, io};
 
-/// Directorio por defecto (dentro del árbol del repo, nunca `C:`).
-const DEFAULT_CLbin_DIR: &str = ".cache/nex0_clbin";
-
 /// Variable de entorno que sobrescribe el directorio de caché.
-const ENV_CLbin_DIR: &str = "NEX0_CLBIN_DIR";
+const ENV_CLBIN_DIR: &str = "NEX0_CLBIN_DIR";
 
 /// Entrada de caché: clave -> ruta del archivo `.clbin` y tamaño en bytes.
 #[derive(Debug, Clone)]
@@ -37,7 +34,7 @@ impl ClbinCache {
     /// Si la variable de entorno `NEX0_CLBIN_DIR` está definida, se usa su
     /// valor como directorio base en lugar de `base`.
     pub fn from_env_or_default(base: PathBuf, quota_bytes: u64) -> Self {
-        let dir = std::env::var(ENV_CLbin_DIR)
+        let dir = std::env::var(ENV_CLBIN_DIR)
             .ok()
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
