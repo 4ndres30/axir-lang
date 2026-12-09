@@ -9,3 +9,5 @@ dist/
 *.exe
 .axir_*/
 *.axir.sig
+scripts/gpu_gate_harness
+scripts/gpu_gate_harness
