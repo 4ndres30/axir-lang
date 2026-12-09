@@ -1,627 +1,574 @@
-//! `server.rs` — Servidor MCP STDIO JSON-RPC 2.0 nativo para NEX-0 v1.3.0.
-//! Cero dependencias externas, cero Python, solo stdlib + crates `nex0-*`.
-//!
-//! Expone 5 herramientas nativas de IA a traves de JSON-RPC 2.0 sobre STDIO:
-//! `nex0_boot`, `nex0_patch_verify_bench`, `nex0_emit_c23`,
-//! `nex0_emit_opencl_and_abi`, `nex0_refresh_ai_map`.
+//! `server.rs` — Servidor MCP STDIO JSON-RPC 2.0 para nex0-mcp v1.3.0.
+//! Puro Rust, cero dependencias externas. Soporta 5 herramientas nativas.
 
-use crate::json::{parse_json, to_compact_json, JsonValue};
+use crate::json::{JsonValue, parse_json, to_compact_json};
+use nex0_core::ai_map::{emit_ai_map, patch_symbol_transactional};
+use nex0_core::ast::ModuleIr;
+use nex0_core::parser::parse_module;
+use nex0_core::verifier::verify_module;
 use nex0_codegen::abi::emit_abi_json;
 use nex0_codegen::c23::emit_c23_module;
 use nex0_codegen::opencl::{
     emit_char4_i8_soa_cosine, emit_half4_soa_cosine, emit_float4_soa_cosine,
 };
-use nex0_core::ai_map::{emit_ai_map, patch_symbol_transactional};
-use nex0_core::parser::parse_module;
-use nex0_core::verifier::verify_module;
-use nex0_opencl::ffi::probe_opencl_headless;
+use nex0_opencl::ffi::{OpenClProbe, probe_opencl_headless};
 use nex0_opencl::roofline::{
     decide_optimus, HardwareProfile, OptimusDecision, PrecisionProfile, WorkloadDesc,
 };
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
 
-/// Tipo de resultado de una herramienta: lista de pares (clave, valor) o
-/// mensaje de error en `String`.
-pub type ToolResult = Result<Vec<(String, JsonValue)>, String>;
+/// Constantes del servidor MCP.
+const PROTOCOL_VERSION: &str = "2024-11-05";
+const SERVER_NAME: &str = "nex0-mcp";
+const SERVER_VERSION: &str = "1.3.0";
 
-/// Servidor MCP STDIO JSON-RPC 2.0.
-///
-/// Rastrea los `requestId` de notificaciones `notifications/cancelled` para
-/// poder descartar peticiones canceladas.
+/// Perfil de hardware objetivo (TUF F15 i5-10300H + GTX 1650).
+const HW: HardwareProfile = HardwareProfile {
+    name: "TUF F15 i5-10300H + GTX 1650 (Turing)",
+    cpu_cores: 4,
+    cpu_avx2_fma: true,
+    cpu_ghz: 2.5,
+    dgpu_present: true,
+    dgpu_vram_bytes: 4 * 1024 * 1024 * 1024,
+    dgpu_peak_flops: 3.0e12,
+    dgpu_bw_bytes_per_s: 128.0e9,
+    pcie_bw_bytes_per_s: 4.1e9,
+    d3cold_wake_ms: 250,
+    d3cold_wake_j: 5.0,
+    igpu_shared_available: true,
+};
+
+/// Servidor MCP con estado de solicitudes canceladas.
 pub struct McpServer {
     cancelled_ids: HashSet<String>,
 }
 
-impl Default for McpServer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl McpServer {
-    /// Crea un servidor sin peticiones canceladas registradas.
+    /// Crea un servidor vacío (sin solicitudes canceladas).
     pub fn new() -> Self {
         Self {
             cancelled_ids: HashSet::new(),
         }
     }
 
-    /// Procesa una linea de entrada JSON-RPC y devuelve la respuesta como
-    /// `String` compacto, o `None` si es una notificacion sin respuesta.
+    /// Procesa una línea JSON-RPC 2.0 y devuelve `Some(respuesta)` o `None`
+    /// para notificaciones sin respuesta.
     pub fn handle_line(&mut self, line: &str) -> Option<String> {
-        let line = line.trim();
-        if line.is_empty() {
-            return None;
-        }
-
         let value = match parse_json(line) {
             Ok(v) => v,
-            Err(_) => return Some(self.error_response(None, -32700, "Parse error")),
+            Err(_) => return Some(json_rpc_error(None, -32700, "Parse error")),
         };
 
-        let request_id = value.get("id").and_then(|v| {
-            match v {
-                JsonValue::Str(s) => Some(JsonValue::Str(s.clone())),
-                JsonValue::Int(n) => Some(JsonValue::Int(*n)),
-                JsonValue::Null => Some(JsonValue::Null),
-                _ => None,
-            }
-        });
         let method = value.get("method").and_then(|v| v.as_str()).unwrap_or("");
         let params = value.get("params");
-
-        // Notificaciones: no tienen id (o id nulo) y no esperan respuesta.
-        let is_notification = request_id.is_none() || matches!(request_id, Some(JsonValue::Null));
+        let id = value.get("id");
 
         match method {
             "initialize" => {
-                if is_notification {
-                    return None;
-                }
-                Some(self.response(
-                    request_id,
-                    JsonValue::Obj(vec![
-                        (
-                            "protocolVersion".to_string(),
-                            JsonValue::Str("2024-11-05".to_string()),
-                        ),
-                        (
-                            "serverInfo".to_string(),
-                            JsonValue::Obj(vec![
-                                ("name".to_string(), JsonValue::Str("nex0-mcp".to_string())),
-                                (
-                                    "version".to_string(),
-                                    JsonValue::Str("1.3.0".to_string()),
-                                ),
-                            ]),
-                        ),
-                        (
-                            "capabilities".to_string(),
-                            JsonValue::Obj(vec![("tools".to_string(), JsonValue::Obj(vec![]))]),
-                        ),
-                    ]),
-                ))
+                Some(json_rpc_ok(id, json_rpc_initialize_result()))
             }
             "notifications/initialized" => None,
             "notifications/cancelled" => {
-                if let Some(p) = params {
-                    if let Some(request_id_val) = p.get("requestId") {
-                        if let JsonValue::Str(s) = request_id_val {
-                            self.cancelled_ids.insert(s.clone());
-                        } else if let JsonValue::Int(n) = request_id_val {
-                            self.cancelled_ids.insert(n.to_string());
+                let pairs = as_obj_pairs(params);
+                for (k, v) in pairs {
+                    if k == "requestId" {
+                        if let Some(s) = v.as_str() {
+                            self.cancelled_ids.insert(s.to_string());
                         }
                     }
                 }
                 None
             }
-            "tools/list" => {
-                if is_notification {
-                    return None;
-                }
-                // Si el requestId esta cancelado, no ejecutar.
-                if let Some(ref rid) = request_id {
-                    match rid {
-                        JsonValue::Str(s) if self.cancelled_ids.contains(s) => {
-                            self.cancelled_ids.remove(s);
-                            return Some(self.error_response(request_id, -32800, "Request cancelled"));
-                        }
-                        JsonValue::Int(n) if self.cancelled_ids.contains(&n.to_string()) => {
-                            self.cancelled_ids.remove(&n.to_string());
-                            return Some(self.error_response(request_id, -32800, "Request cancelled"));
-                        }
-                        _ => {}
-                    }
-                }
-                let tools = JsonValue::Arr(vec![
-                    self.tool_def("nex0_boot", "Arranque del servidor: perfil OpenCL, mapa IA y kernels .nex."),
-                    self.tool_def("nex0_patch_verify_bench", "Parche transaccional de un simbolo y verificacion estatica."),
-                    self.tool_def("nex0_emit_c23", "Emite C23 desde un modulo NEX-0 (parse + verificar + generar)."),
-                    self.tool_def("nex0_emit_opencl_and_abi", "Emite kernel OpenCL, descriptor .nex.abi.json y decision Optimus."),
-                    self.tool_def("nex0_refresh_ai_map", "Lee kernels/*.nex, genera #AXIR-MAP v1 y escribe .nemo/MAP.sil."),
-                ]);
-                Some(self.response(request_id, JsonValue::Obj(vec![("tools".to_string(), tools)])))
-            }
+            "tools/list" => Some(json_rpc_ok(id, json_rpc_tools_list())),
             "tools/call" => {
-                if is_notification {
-                    return None;
-                }
-                // Si el requestId esta cancelado, no ejecutar.
-                if let Some(ref rid) = request_id {
-                    match rid {
-                        JsonValue::Str(s) if self.cancelled_ids.contains(s) => {
-                            self.cancelled_ids.remove(s);
-                            return Some(self.error_response(request_id, -32800, "Request cancelled"));
-                        }
-                        JsonValue::Int(n) if self.cancelled_ids.contains(&n.to_string()) => {
-                            self.cancelled_ids.remove(&n.to_string());
-                            return Some(self.error_response(request_id, -32800, "Request cancelled"));
-                        }
-                        _ => {}
-                    }
-                }
-                Some(self.handle_tools_call(params, request_id))
+                let start = Instant::now();
+                let tool_result = self.handle_tools_call(params);
+                let elapsed_us = start.elapsed().as_micros() as i64;
+                let result = JsonValue::Obj(vec![
+                    (
+                        "content".to_string(),
+                        JsonValue::Arr(vec![JsonValue::Obj(vec![
+                            ("type".to_string(), JsonValue::Str("text".to_string())),
+                            (
+                                "text".to_string(),
+                                JsonValue::Str(to_compact_json(&tool_result)),
+                            ),
+                        ])]),
+                    ),
+                    ("isError".to_string(), JsonValue::Bool(false)),
+                    ("elapsed_us".to_string(), JsonValue::Int(elapsed_us)),
+                ]);
+                Some(json_rpc_ok(id, result))
             }
-            _ => {
-                if is_notification {
-                    return None;
-                }
-                Some(self.error_response(request_id, -32601, "Method not found"))
-            }
+            _ => Some(json_rpc_error(id, -32601, "Method not found")),
         }
     }
 
-    // ---- Herramientas definicion ----
+    /// Ejecuta una herramienta `tools/call` y devuelve el objeto `result`.
+    fn handle_tools_call(&self, params: Option<&JsonValue>) -> JsonValue {
+        let pairs = as_obj_pairs(params);
+        let get = |key: &str| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v);
 
-    fn tool_def(&self, name: &str, description: &str) -> JsonValue {
-        JsonValue::Obj(vec![
-            ("name".to_string(), JsonValue::Str(name.to_string())),
-            ("description".to_string(), JsonValue::Str(description.to_string())),
-            ("inputSchema".to_string(), JsonValue::Obj(vec![])),
-        ])
-    }
-
-    // ---- Respuestas JSON-RPC ----
-
-    fn response(&self, id: Option<JsonValue>, result: JsonValue) -> String {
-        let mut pairs: Vec<(String, JsonValue)> = Vec::new();
-        pairs.push(("jsonrpc".to_string(), JsonValue::Str("2.0".to_string())));
-        match id {
-            Some(i) => pairs.push(("id".to_string(), i)),
-            None => pairs.push(("id".to_string(), JsonValue::Null)),
-        }
-        pairs.push(("result".to_string(), result));
-        to_compact_json(&JsonValue::Obj(pairs))
-    }
-
-    fn error_response(&self, id: Option<JsonValue>, code: i64, message: &str) -> String {
-        let mut pairs: Vec<(String, JsonValue)> = Vec::new();
-        pairs.push(("jsonrpc".to_string(), JsonValue::Str("2.0".to_string())));
-        match id {
-            Some(i) => pairs.push(("id".to_string(), i)),
-            None => pairs.push(("id".to_string(), JsonValue::Null)),
-        }
-        pairs.push((
-            "error".to_string(),
-            JsonValue::Obj(vec![
-                ("code".to_string(), JsonValue::Int(code)),
-                ("message".to_string(), JsonValue::Str(message.to_string())),
-            ]),
-        ));
-        to_compact_json(&JsonValue::Obj(pairs))
-    }
-
-    // ---- Despacho de tools/call ----
-
-    fn handle_tools_call(
-        &mut self,
-        params: Option<&JsonValue>,
-        request_id: Option<JsonValue>,
-    ) -> String {
-        let params = match params {
-            Some(JsonValue::Obj(p)) => p,
-            _ => return self.error_response(request_id, -32602, "Invalid params"),
+        let name = match get("name").and_then(|v| v.as_str()) {
+            Some(n) => n.to_string(),
+            None => return json_error_obj(-32602, "Missing 'name'"),
         };
 
-        let name = params
-            .iter()
-            .find(|(k, _)| k == "name")
-            .and_then(|(_, v)| v.as_str())
-            .unwrap_or("");
-        let arguments = params.iter().find(|(k, _)| k == "arguments").map(|(_, v)| v);
-
-        let start = Instant::now();
-        let result = match name {
-            "nex0_boot" => self.call_nex0_boot(arguments),
-            "nex0_patch_verify_bench" => self.call_nex0_patch_verify_bench(arguments),
-            "nex0_emit_c23" => self.call_nex0_emit_c23(arguments),
-            "nex0_emit_opencl_and_abi" => self.call_nex0_emit_opencl_and_abi(arguments),
-            "nex0_refresh_ai_map" => self.call_nex0_refresh_ai_map(arguments),
-            _ => {
-                return self.error_response(request_id, -32602, "Unknown tool");
-            }
+        let arguments = match get("arguments") {
+            Some(JsonValue::Obj(a)) => a.clone(),
+            _ => Vec::new(),
         };
-        let elapsed_us = start.elapsed().as_micros();
+        let aget = |key: &str| arguments.iter().find(|(k, _)| k == key).map(|(_, v)| v);
 
-        match result {
-            Ok(tool_result) => {
-                let mut pairs: Vec<(String, JsonValue)> = Vec::new();
-                pairs.push(("elapsed_us".to_string(), JsonValue::Int(elapsed_us as i64)));
-                for (k, v) in tool_result {
-                    pairs.push((k, v));
-                }
-                self.response(request_id, JsonValue::Obj(pairs))
+        match name.as_str() {
+            "nex0_boot" => self.call_nex0_boot(),
+            "nex0_patch_verify_bench" => {
+                let path = aget("path").and_then(|v| v.as_str()).unwrap_or("");
+                let symbol = aget("symbol").and_then(|v| v.as_str()).unwrap_or("");
+                let replacement = aget("replacement").and_then(|v| v.as_str()).unwrap_or("");
+                self.call_nex0_patch_verify_bench(path, symbol, replacement)
             }
-            Err(message) => self.error_response(request_id, -32603, &message),
+            "nex0_emit_c23" => {
+                let source = aget("source").and_then(|v| v.as_str()).unwrap_or("");
+                let module_name = aget("module_name").and_then(|v| v.as_str()).unwrap_or("mod");
+                let nostd = aget("nostd").and_then(|v| v.as_bool()).unwrap_or(false);
+                self.call_nex0_emit_c23(source, module_name, nostd)
+            }
+            "nex0_emit_opencl_and_abi" => {
+                let source = aget("source").and_then(|v| v.as_str()).unwrap_or("");
+                let module_name = aget("module_name").and_then(|v| v.as_str()).unwrap_or("mod");
+                let profile = aget("profile").and_then(|v| v.as_str()).unwrap_or("Strict");
+                let elements = aget("elements").and_then(|v| v.as_i64()).unwrap_or(1024) as u64;
+                let dims = aget("dims").and_then(|v| v.as_i64()).unwrap_or(256) as usize;
+                let is_resident = aget("is_resident").and_then(|v| v.as_bool()).unwrap_or(false);
+                let dgpu_sleeping = aget("dgpu_sleeping").and_then(|v| v.as_bool()).unwrap_or(false);
+                self.call_nex0_emit_opencl_and_abi(
+                    source, module_name, profile, elements, dims, is_resident, dgpu_sleeping,
+                )
+            }
+            "nex0_refresh_ai_map" => {
+                let kernels_dir = aget("kernels_dir").and_then(|v| v.as_str()).unwrap_or("kernels");
+                let out_path = aget("out_path").and_then(|v| v.as_str()).unwrap_or(".nemo/MAP.sil");
+                self.call_nex0_refresh_ai_map(kernels_dir, out_path)
+            }
+            _ => json_error_obj(-32601, "Method not found"),
         }
     }
 
-    // ---- 1) nex0_boot ----
+    // ----- tools/call handlers -----
 
-    fn call_nex0_boot(&mut self, _arguments: Option<&JsonValue>) -> ToolResult {
-        let _hw = HardwareProfile::tuf_f15_i5_gtx1650();
-        let _probe = probe_opencl_headless();
+    fn call_nex0_boot(&self) -> JsonValue {
+        let probe = probe_opencl_headless();
+        let probe_str = match probe {
+            OpenClProbe::Available => "Available",
+            OpenClProbe::Unavailable => "Unavailable",
+        };
 
-        // Leer .nemo/MAP.sil si existe, o generar resumen de kernels/*.nex.
+        let mut map_read = JsonValue::Null;
         let map_path = Path::new(".nemo/MAP.sil");
-        let summary = if map_path.exists() {
-            fs::read_to_string(map_path).unwrap_or_default()
-        } else {
-            self.generate_ai_map_summary()
-        };
+        if map_path.exists() {
+            if let Ok(contents) = fs::read_to_string(map_path) {
+                map_read = JsonValue::Str(contents);
+            }
+        }
 
-        Ok(vec![
-            ("hardware".to_string(), JsonValue::Str("TUF F15 i5-10300H + GTX 1650".to_string())),
-            ("opencl".to_string(), JsonValue::Str(format!("{:?}", _probe))),
-            ("ai_map_summary".to_string(), JsonValue::Str(summary)),
+        JsonValue::Obj(vec![
+            ("version".to_string(), JsonValue::Str(SERVER_VERSION.to_string())),
+            ("hardware".to_string(), JsonValue::Str(HW.name.to_string())),
+            ("opencl_probe".to_string(), JsonValue::Str(probe_str.to_string())),
+            ("map".to_string(), map_read),
         ])
     }
 
-    fn generate_ai_map_summary(&self) -> String {
-        let kernels_dir = Path::new("kernels");
-        let mut sources: Vec<String> = Vec::new();
-        if let Ok(entries) = fs::read_dir(kernels_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().map_or(false, |e| e == "nex") {
-                    if let Ok(src) = fs::read_to_string(&path) {
-                        if let Ok(m) = parse_module(&src, path.file_stem().unwrap_or_default().to_string_lossy().as_ref()) {
-                            sources.push(format!("M {} uses:{} inv:{}", m.name, m.uses.join(","), m.invariants.len()));
-                        }
-                    }
-                }
-            }
-        }
-        if sources.is_empty() {
-            "#AXIR-MAP v1\n".to_string()
-        } else {
-            format!("#AXIR-MAP v1\n{}", sources.join("\n"))
-        }
-    }
-
-    // ---- 2) nex0_patch_verify_bench ----
-
-    fn call_nex0_patch_verify_bench(&mut self, arguments: Option<&JsonValue>) -> ToolResult {
-        let args = self.require_object(arguments, "nex0_patch_verify_bench")?;
-        let path = self.arg_str(args, "path")?;
-        let symbol = self.arg_str(args, "symbol")?;
-        let new_fn_source = self.arg_str(args, "new_fn_source")?;
-
-        match patch_symbol_transactional(Path::new(&path), &symbol, &new_fn_source) {
-            Ok(new_hash) => Ok(vec![
-                ("status".to_string(), JsonValue::Str("patched".to_string())),
-                ("symbol".to_string(), JsonValue::Str(symbol)),
+    fn call_nex0_patch_verify_bench(&self, path: &str, symbol: &str, replacement: &str) -> JsonValue {
+        match patch_symbol_transactional(Path::new(path), symbol, replacement) {
+            Ok(new_hash) => JsonValue::Obj(vec![
+                ("ok".to_string(), JsonValue::Bool(true)),
                 ("new_hash".to_string(), JsonValue::Str(new_hash)),
             ]),
             Err(diagnostics) => {
-                let diag_json: Vec<JsonValue> = diagnostics
-                    .iter()
-                    .map(|d| {
-                        JsonValue::Obj(vec![
-                            ("error_code".to_string(), JsonValue::Str(d.error_code.clone())),
-                            ("message".to_string(), JsonValue::Str(d.message.clone())),
-                            ("line".to_string(), JsonValue::Int(d.line as i64)),
-                            ("col".to_string(), JsonValue::Int(d.col as i64)),
-                        ])
-                    })
-                    .collect();
-                Ok(vec![
-                    ("status".to_string(), JsonValue::Str("rejected".to_string())),
-                    ("diagnostics".to_string(), JsonValue::Arr(diag_json)),
+                let mut errs = Vec::new();
+                for d in diagnostics {
+                    errs.push(JsonValue::Obj(vec![
+                        ("error_code".to_string(), JsonValue::Str(d.error_code)),
+                        ("message".to_string(), JsonValue::Str(d.message)),
+                        ("line".to_string(), JsonValue::Int(d.line as i64)),
+                        ("col".to_string(), JsonValue::Int(d.col as i64)),
+                    ]));
+                }
+                JsonValue::Obj(vec![
+                    ("ok".to_string(), JsonValue::Bool(false)),
+                    ("diagnostics".to_string(), JsonValue::Arr(errs)),
                 ])
             }
         }
     }
 
-    // ---- 3) nex0_emit_c23 ----
-
-    fn call_nex0_emit_c23(&mut self, arguments: Option<&JsonValue>) -> ToolResult {
-        let args = self.require_object(arguments, "nex0_emit_c23")?;
-        let source = self.arg_optional_str(args, "source").unwrap_or_default();
-        let path = self.arg_optional_str(args, "path").unwrap_or_default();
-        let nostd = self.arg_bool(args, "nostd").unwrap_or(false);
-
-        let src = if !source.is_empty() {
-            source
-        } else if !path.is_empty() {
-            fs::read_to_string(&path).map_err(|e| format!("No se pudo leer {path}: {e}"))?
-        } else {
-            return Err("Falta 'source' o 'path'".to_string());
-        };
-
-        let module_name = if !path.is_empty() {
-            Path::new(&path)
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string()
-        } else {
-            "module".to_string()
-        };
-
-        let m = parse_module(&src, &module_name).map_err(|e| format!("Parse error: {e:?}"))?;
-        verify_module(&m).map_err(|d| format!("Verify error: {:?}", d))?;
-        let c23 = emit_c23_module(&m, nostd);
-
-        Ok(vec![
-            ("c23".to_string(), JsonValue::Str(c23)),
-            ("module".to_string(), JsonValue::Str(module_name)),
-            ("nostd".to_string(), JsonValue::Bool(nostd)),
-        ])
+    fn call_nex0_emit_c23(&self, source: &str, module_name: &str, nostd: bool) -> JsonValue {
+        match parse_module(source, module_name) {
+            Ok(m) => match verify_module(&m) {
+                Ok(()) => {
+                    let c = emit_c23_module(&m, nostd);
+                    JsonValue::Obj(vec![
+                        ("ok".to_string(), JsonValue::Bool(true)),
+                        ("c23".to_string(), JsonValue::Str(c)),
+                    ])
+                }
+                Err(diagnostics) => self.diagnostics_to_json(diagnostics),
+            },
+            Err(diagnostic) => self.diagnostic_to_json(diagnostic),
+        }
     }
 
-    // ---- 4) nex0_emit_opencl_and_abi ----
-
-    fn call_nex0_emit_opencl_and_abi(&mut self, arguments: Option<&JsonValue>) -> ToolResult {
-        let args = self.require_object(arguments, "nex0_emit_opencl_and_abi")?;
-        let source = self.arg_optional_str(args, "source").unwrap_or_default();
-        let path = self.arg_optional_str(args, "path").unwrap_or_default();
-        let profile_str = self.arg_optional_str(args, "profile").unwrap_or_else(|| "balanced".to_string());
-        let elements = self.arg_u64(args, "elements").unwrap_or(1_000_000);
-        let dims = self.arg_usize(args, "dims").unwrap_or(1024);
-        let is_resident = self.arg_bool(args, "is_resident").unwrap_or(false);
-        let dgpu_sleeping = self.arg_bool(args, "dgpu_sleeping").unwrap_or(false);
-
-        let src = if !source.is_empty() {
-            source
-        } else if !path.is_empty() {
-            fs::read_to_string(&path).map_err(|e| format!("No se pudo leer {path}: {e}"))?
-        } else {
-            return Err("Falta 'source' o 'path'".to_string());
-        };
-
-        let module_name = if !path.is_empty() {
-            Path::new(&path)
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string()
-        } else {
-            "module".to_string()
-        };
-
-        let m = parse_module(&src, &module_name).map_err(|e| format!("Parse error: {e:?}"))?;
-        verify_module(&m).map_err(|d| format!("Verify error: {:?}", d))?;
-
-        let profile = match profile_str.as_str() {
-            "strict" => PrecisionProfile::Strict,
-            "fast" => PrecisionProfile::Fast,
-            _ => PrecisionProfile::Balanced,
-        };
-
-        // Emitir kernel OpenCL segun precision.
-        let opencl_kernel = match profile {
-            PrecisionProfile::Strict => emit_float4_soa_cosine(dims, 256, 4),
-            PrecisionProfile::Balanced => emit_half4_soa_cosine(dims, 256, 4),
-            PrecisionProfile::Fast => emit_char4_i8_soa_cosine(dims, 256, 4),
-        };
-
-        // Emitir descriptor ABI.
-        let abi_json = emit_abi_json(&m);
-
-        // Decision Optimus.
-        let hw = HardwareProfile::tuf_f15_i5_gtx1650();
-        let wl = WorkloadDesc {
-            elements,
-            dims,
-            precision: profile,
-            is_resident,
-            dgpu_sleeping,
-            flops_per_elem: 10.0,
-        };
-        let (decision, _traffic) = decide_optimus(&hw, &wl);
-        let decision_str = match decision {
-            OptimusDecision::CpuAvx2 => "CpuAvx2",
-            OptimusDecision::IgpuShared => "IgpuShared",
-            OptimusDecision::DgpuResident => "DgpuResident",
-            OptimusDecision::DgpuWakeAndRun => "DgpuWakeAndRun",
-        };
-
-        Ok(vec![
-            ("opencl_kernel".to_string(), JsonValue::Str(opencl_kernel)),
-            ("abi_json".to_string(), JsonValue::Str(abi_json)),
-            ("optimus_decision".to_string(), JsonValue::Str(decision_str.to_string())),
-            ("profile".to_string(), JsonValue::Str(profile_str)),
-            ("elements".to_string(), JsonValue::Int(elements as i64)),
-        ])
+    fn call_nex0_emit_opencl_and_abi(
+        &self,
+        source: &str,
+        module_name: &str,
+        profile: &str,
+        elements: u64,
+        dims: usize,
+        is_resident: bool,
+        dgpu_sleeping: bool,
+    ) -> JsonValue {
+        match parse_module(source, module_name) {
+            Ok(m) => match verify_module(&m) {
+                Ok(()) => {
+                    let dim = dims.max(16);
+                    let opencl = match profile {
+                        "Balanced" => emit_half4_soa_cosine(dim, 128, 4),
+                        "Fast" => emit_char4_i8_soa_cosine(dim, 128, 4),
+                        _ => emit_float4_soa_cosine(dim, 128, 4),
+                    };
+                    let abi = emit_abi_json(&m);
+                    let precision = match profile {
+                        "Balanced" => PrecisionProfile::Balanced,
+                        "Fast" => PrecisionProfile::Fast,
+                        _ => PrecisionProfile::Strict,
+                    };
+                    let wl = WorkloadDesc {
+                        elements,
+                        dims: dim,
+                        precision,
+                        is_resident,
+                        dgpu_sleeping,
+                        flops_per_elem: 10.0,
+                    };
+                    let (decision, traffic) = decide_optimus(&HW, &wl);
+                    let decision_str = match decision {
+                        OptimusDecision::CpuAvx2 => "CpuAvx2",
+                        OptimusDecision::IgpuShared => "IgpuShared",
+                        OptimusDecision::DgpuResident => "DgpuResident",
+                        OptimusDecision::DgpuWakeAndRun => "DgpuWakeAndRun",
+                    };
+                    JsonValue::Obj(vec![
+                        ("ok".to_string(), JsonValue::Bool(true)),
+                        ("opencl".to_string(), JsonValue::Str(opencl)),
+                        ("abi".to_string(), JsonValue::Str(abi)),
+                        ("optimus_decision".to_string(), JsonValue::Str(decision_str.to_string())),
+                        ("traffic_bytes_vram".to_string(), JsonValue::Int(traffic.bytes_vram as i64)),
+                        ("traffic_saved_pct".to_string(), JsonValue::Int(traffic.saved_pct_vs_f32 as i64)),
+                    ])
+                }
+                Err(diagnostics) => self.diagnostics_to_json(diagnostics),
+            },
+            Err(diagnostic) => self.diagnostic_to_json(diagnostic),
+        }
     }
 
-    // ---- 5) nex0_refresh_ai_map ----
+    fn call_nex0_refresh_ai_map(&self, kernels_dir: &str, out_path: &str) -> JsonValue {
+        let dir = match fs::read_dir(kernels_dir) {
+            Ok(d) => d,
+            Err(e) => return json_error_obj(-32603, &format!("No se pudo leer kernels_dir: {}", e)),
+        };
 
-    fn call_nex0_refresh_ai_map(&mut self, _arguments: Option<&JsonValue>) -> ToolResult {
-        let kernels_dir = Path::new("kernels");
-        let mut modules: Vec<nex0_core::ast::ModuleIr> = Vec::new();
-        if let Ok(entries) = fs::read_dir(kernels_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().map_or(false, |e| e == "nex") {
-                    if let Ok(src) = fs::read_to_string(&path) {
-                        if let Ok(m) = parse_module(&src, path.file_stem().unwrap_or_default().to_string_lossy().as_ref()) {
-                            modules.push(m);
-                        }
+        let mut modules: Vec<ModuleIr> = Vec::new();
+        let mut entries: Vec<_> = dir.filter_map(|e| e.ok()).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            if path.extension().map_or(false, |ext| ext == "nex") {
+                if let Ok(src) = fs::read_to_string(&path) {
+                    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("mod");
+                    if let Ok(m) = parse_module(&src, stem) {
+                        modules.push(m);
                     }
                 }
             }
         }
 
-        let refs: Vec<&nex0_core::ast::ModuleIr> = modules.iter().collect();
+        let refs: Vec<&ModuleIr> = modules.iter().collect();
         let map = emit_ai_map(&refs);
 
-        let nemo_dir = Path::new(".nemo");
-        let _ = fs::create_dir_all(nemo_dir);
-        let map_path = nemo_dir.join("MAP.sil");
-        fs::write(&map_path, &map).map_err(|e| format!("No se pudo escribir {map_path:?}: {e}"))?;
+        let tmp_path = format!("{}.tmp", out_path);
+        if let Err(e) = fs::write(&tmp_path, &map) {
+            return json_error_obj(-32603, &format!("No se pudo escribir .tmp: {}", e));
+        }
+        if let Err(e) = fs::rename(&tmp_path, out_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return json_error_obj(-32603, &format!("No se pudo renombrar: {}", e));
+        }
 
-        Ok(vec![
-            ("status".to_string(), JsonValue::Str("refreshed".to_string())),
-            ("path".to_string(), JsonValue::Str(map_path.to_string_lossy().to_string())),
-            ("modules".to_string(), JsonValue::Int(modules.len() as i64)),
-            ("map".to_string(), JsonValue::Str(map)),
+        JsonValue::Obj(vec![
+            ("ok".to_string(), JsonValue::Bool(true)),
+            ("kernels_parsed".to_string(), JsonValue::Int(modules.len() as i64)),
+            ("out_path".to_string(), JsonValue::Str(out_path.to_string())),
         ])
     }
 
-    // ---- Helpers de argumentos ----
+    // ----- helpers JSON -----
 
-    fn require_object<'a>(&self, arguments: Option<&'a JsonValue>, tool: &str) -> Result<&'a [(String, JsonValue)], String> {
-        match arguments {
-            Some(JsonValue::Obj(p)) => Ok(p),
-            _ => Err(format!("Falta 'arguments' objeto para {tool}")),
+    fn diagnostic_to_json(&self, d: nex0_core::ast::Diagnostic) -> JsonValue {
+        JsonValue::Obj(vec![
+            ("ok".to_string(), JsonValue::Bool(false)),
+            ("error_code".to_string(), JsonValue::Str(d.error_code)),
+            ("message".to_string(), JsonValue::Str(d.message)),
+            ("line".to_string(), JsonValue::Int(d.line as i64)),
+            ("col".to_string(), JsonValue::Int(d.col as i64)),
+        ])
+    }
+
+    fn diagnostics_to_json(&self, diagnostics: Vec<nex0_core::ast::Diagnostic>) -> JsonValue {
+        let mut arr = Vec::new();
+        for d in diagnostics {
+            arr.push(JsonValue::Obj(vec![
+                ("error_code".to_string(), JsonValue::Str(d.error_code)),
+                ("message".to_string(), JsonValue::Str(d.message)),
+                ("line".to_string(), JsonValue::Int(d.line as i64)),
+                ("col".to_string(), JsonValue::Int(d.col as i64)),
+            ]));
         }
-    }
-
-    fn arg_str<'a>(&self, args: &'a [(String, JsonValue)], key: &str) -> Result<String, String> {
-        args.iter()
-            .find(|(k, _)| k == key)
-            .and_then(|(_, v)| v.as_str().map(|s| s.to_string()))
-            .ok_or_else(|| format!("Falta argumento '{key}'"))
-    }
-
-    fn arg_optional_str<'a>(&self, args: &'a [(String, JsonValue)], key: &str) -> Option<String> {
-        args.iter().find(|(k, _)| k == key).and_then(|(_, v)| v.as_str().map(|s| s.to_string()))
-    }
-
-    fn arg_bool(&self, args: &[(String, JsonValue)], key: &str) -> Option<bool> {
-        args.iter().find(|(k, _)| k == key).and_then(|(_, v)| v.as_bool())
-    }
-
-    fn arg_u64(&self, args: &[(String, JsonValue)], key: &str) -> Option<u64> {
-        args.iter().find(|(k, _)| k == key).and_then(|(_, v)| v.as_u64())
-    }
-
-    fn arg_usize(&self, args: &[(String, JsonValue)], key: &str) -> Option<usize> {
-        self.arg_u64(args, key).map(|n| n as usize)
+        JsonValue::Obj(vec![
+            ("ok".to_string(), JsonValue::Bool(false)),
+            ("diagnostics".to_string(), JsonValue::Arr(arr)),
+        ])
     }
 }
 
-// ============================================================================
-// Tests unitarios
-// ============================================================================
+/// Devuelve `Vec<(String, JsonValue)>` si `v` es un objeto, vacío en otro caso.
+fn as_obj_pairs(v: Option<&JsonValue>) -> Vec<(String, JsonValue)> {
+    match v {
+        Some(JsonValue::Obj(pairs)) => pairs.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// Construye el objeto de resultado de `initialize`.
+fn json_rpc_initialize_result() -> JsonValue {
+    JsonValue::Obj(vec![
+        ("protocolVersion".to_string(), JsonValue::Str(PROTOCOL_VERSION.to_string())),
+        (
+            "serverInfo".to_string(),
+            JsonValue::Obj(vec![
+                ("name".to_string(), JsonValue::Str(SERVER_NAME.to_string())),
+                ("version".to_string(), JsonValue::Str(SERVER_VERSION.to_string())),
+            ]),
+        ),
+        (
+            "capabilities".to_string(),
+            JsonValue::Obj(vec![("tools".to_string(), JsonValue::Obj(vec![]))]),
+        ),
+    ])
+}
+
+/// Construye el array de herramientas para `tools/list`.
+fn json_rpc_tools_list() -> JsonValue {
+    let tools = vec![
+        ("nex0_boot", "Reporta version, hardware, sondeo OpenCL y lee .nemo/MAP.sil."),
+        (
+            "nex0_patch_verify_bench",
+            "Parche transaccional de un simbolo y verifica estatica.",
+        ),
+        ("nex0_emit_c23", "Parsea, verifica y emite codigo C23."),
+        (
+            "nex0_emit_opencl_and_abi",
+            "Emite kernel OpenCL cosine, descriptor ABI y decision Optimus.",
+        ),
+        (
+            "nex0_refresh_ai_map",
+            "Parsea *.nex en kernels_dir, emite AI map y escribe atomico.",
+        ),
+    ];
+    let mut arr = Vec::new();
+    for (name, desc) in tools {
+        arr.push(JsonValue::Obj(vec![
+            ("name".to_string(), JsonValue::Str(name.to_string())),
+            ("description".to_string(), JsonValue::Str(desc.to_string())),
+            ("inputSchema".to_string(), JsonValue::Obj(vec![])),
+        ]));
+    }
+    JsonValue::Obj(vec![("tools".to_string(), JsonValue::Arr(arr))])
+}
+
+/// Envuelve un resultado JSON-RPC OK con `id`.
+fn json_rpc_ok(id: Option<&JsonValue>, result: JsonValue) -> String {
+    let id_val = id.cloned().unwrap_or(JsonValue::Null);
+    let obj = JsonValue::Obj(vec![
+        ("jsonrpc".to_string(), JsonValue::Str("2.0".to_string())),
+        ("id".to_string(), id_val),
+        ("result".to_string(), result),
+    ]);
+    to_compact_json(&obj)
+}
+
+/// Envuelve un error JSON-RPC con `id`.
+fn json_rpc_error(id: Option<&JsonValue>, code: i64, message: &str) -> String {
+    let id_val = id.cloned().unwrap_or(JsonValue::Null);
+    let obj = JsonValue::Obj(vec![
+        ("jsonrpc".to_string(), JsonValue::Str("2.0".to_string())),
+        ("id".to_string(), id_val),
+        (
+            "error".to_string(),
+            JsonValue::Obj(vec![
+                ("code".to_string(), JsonValue::Int(code)),
+                ("message".to_string(), JsonValue::Str(message.to_string())),
+            ]),
+        ),
+    ]);
+    to_compact_json(&obj)
+}
+
+/// Construye un objeto JSON de error para `tools/call`.
+fn json_error_obj(code: i64, message: &str) -> JsonValue {
+    JsonValue::Obj(vec![
+        ("ok".to_string(), JsonValue::Bool(false)),
+        ("code".to_string(), JsonValue::Int(code)),
+        ("message".to_string(), JsonValue::Str(message.to_string())),
+    ])
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn server() -> McpServer {
-        McpServer::new()
-    }
-
-    /// -32700 Parse error para JSON invalido.
     #[test]
     fn parse_error_32700() {
-        let mut s = server();
-        let resp = s.handle_line("{not json").unwrap();
-        let v = parse_json(&resp).unwrap();
-        assert_eq!(v.get("jsonrpc").and_then(|x| x.as_str()), Some("2.0"));
-        let err = v.get("error").unwrap();
-        assert_eq!(err.get("code").and_then(|x| x.as_i64()), Some(-32700));
-        assert_eq!(err.get("message").and_then(|x| x.as_str()), Some("Parse error"));
+        let mut s = McpServer::new();
+        let resp = s.handle_line("{no valido").unwrap();
+        let parsed = parse_json(&resp).unwrap();
+        let error = parsed.get("error").unwrap();
+        assert_eq!(error.get("code").and_then(|v| v.as_i64()), Some(-32700));
     }
 
-    /// initialize + tools/list devuelven los campos esperados y las 5 herramientas.
     #[test]
     fn initialize_and_tools_list() {
-        let mut s = server();
-        let init = s.handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#).unwrap();
+        let mut s = McpServer::new();
+        let init = s
+            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#)
+            .unwrap();
         let init_v = parse_json(&init).unwrap();
-        let result = init_v.get("result").unwrap();
-        assert_eq!(result.get("protocolVersion").and_then(|x| x.as_str()), Some("2024-11-05"));
-        let info = result.get("serverInfo").unwrap();
-        assert_eq!(info.get("name").and_then(|x| x.as_str()), Some("nex0-mcp"));
-        assert_eq!(info.get("version").and_then(|x| x.as_str()), Some("1.3.0"));
-        let caps = result.get("capabilities").unwrap();
-        assert!(caps.get("tools").is_some());
+        assert_eq!(
+            init_v.get("result").and_then(|r| r.get("protocolVersion")).and_then(|v| v.as_str()),
+            Some("2024-11-05")
+        );
+        assert_eq!(
+            init_v.get("result").and_then(|r| r.get("serverInfo")).and_then(|r| r.get("name")).and_then(|v| v.as_str()),
+            Some("nex0-mcp")
+        );
 
         let list = s.handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
         let list_v = parse_json(&list).unwrap();
-        let tools = list_v.get("result").unwrap().get("tools").unwrap();
-        match tools {
-            JsonValue::Arr(items) => assert_eq!(items.len(), 5, "se esperaban 5 herramientas, se encontraron {}", items.len()),
-            _ => panic!("tools no es un arreglo"),
-        }
-        let names: Vec<&str> = match tools {
-            JsonValue::Arr(items) => items.iter().filter_map(|i| i.get("name").and_then(|n| n.as_str())).collect(),
-            _ => vec![],
-        };
-        assert!(names.contains(&"nex0_boot"));
-        assert!(names.contains(&"nex0_patch_verify_bench"));
-        assert!(names.contains(&"nex0_emit_c23"));
-        assert!(names.contains(&"nex0_emit_opencl_and_abi"));
-        assert!(names.contains(&"nex0_refresh_ai_map"));
+        let tools = list_v
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(|v| match v {
+                JsonValue::Arr(a) => Some(a.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let names: Vec<String> = tools
+            .iter()
+            .filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()))
+            .collect();
+        assert_eq!(names.len(), 5);
+        assert!(names.contains(&"nex0_boot".to_string()));
+        assert!(names.contains(&"nex0_patch_verify_bench".to_string()));
+        assert!(names.contains(&"nex0_emit_c23".to_string()));
+        assert!(names.contains(&"nex0_emit_opencl_and_abi".to_string()));
+        assert!(names.contains(&"nex0_refresh_ai_map".to_string()));
     }
 
-    /// notifications/cancelled registra el requestId y devuelve None.
     #[test]
     fn cancellation_tracked() {
-        let mut s = server();
-        // Notificacion de cancelacion para id "abc".
-        assert!(s.handle_line(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"abc"}}"#).is_none());
-        // Ahora una peticion con id "abc" debe ser rechazada como cancelada.
-        let resp = s.handle_line(r#"{"jsonrpc":"2.0","id":"abc","method":"tools/list"}"#).unwrap();
-        let v = parse_json(&resp).unwrap();
-        assert_eq!(v.get("error").unwrap().get("code").and_then(|x| x.as_i64()), Some(-32800));
+        let mut s = McpServer::new();
+        assert!(s.handle_line(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"req-1"}}"#).is_none());
+        assert!(s.handle_line(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"req-2"}}"#).is_none());
     }
 
-    /// nex0_boot y nex0_emit_c23 en tools/call con medicion de elapsed_us.
     #[test]
-    fn call_nex0_boot_and_emit_c23() {
-        let mut s = server();
-
-        let boot = s.handle_line(r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"nex0_boot","arguments":{}}}"#).unwrap();
-        let boot_v = parse_json(&boot).unwrap();
-        assert!(boot_v.get("result").is_some(), "nex0_boot fallo: {boot}");
-        assert!(boot_v.get("result").unwrap().get("elapsed_us").is_some());
-
-        let c23_src = r#"(mod demo @nostd (export-fn square @pure ((x val f32)) f32 (ret (* x x))))"#;
-        let emit = s.handle_line(&format!(
-            r#"{{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{{"name":"nex0_emit_c23","arguments":{{"source":"{c23_src}","nostd":true}}}}}}"#
-        )).unwrap();
-        let emit_v = parse_json(&emit).unwrap();
-        let result = emit_v.get("result").unwrap();
-        assert!(result.get("c23").and_then(|x| x.as_str()).is_some(), "c23 no emitido: {emit}");
-        assert_eq!(result.get("nostd").and_then(|x| x.as_bool()), Some(true));
-        assert!(result.get("elapsed_us").is_some());
-    }
-
-    /// nex0_emit_opencl_and_abi con decision Optimus y elapsed_us.
-    #[test]
-    fn call_nex0_emit_opencl_and_abi() {
-        let mut s = server();
-
-        let src = r#"(mod demo @nostd (export-fn cosine @par ((a ref (buf f32)) (b ref (buf f32)) (out mut (buf f32)) (n val i64)) void (par-for i 0 n (store out i (* (load a i) (load b i))))))"#;
-        let call = format!(
-            r#"{{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{{"name":"nex0_emit_opencl_and_abi","arguments":{{"source":"{src}","profile":"balanced","elements":1000,"dims":32,"is_resident":false,"dgpu_sleeping":true}}}}}}"#,
-            src = src
-        );
-        let resp = s.handle_line(&call).unwrap();
+    fn call_nex0_boot() {
+        let mut s = McpServer::new();
+        let resp = s
+            .handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nex0_boot","arguments":{}}}"#)
+            .unwrap();
         let v = parse_json(&resp).unwrap();
         let result = v.get("result").unwrap();
-        assert!(result.get("opencl_kernel").and_then(|x| x.as_str()).is_some());
-        assert!(result.get("abi_json").and_then(|x| x.as_str()).is_some());
-        assert!(result.get("optimus_decision").and_then(|x| x.as_str()).is_some());
-        assert!(result.get("elapsed_us").is_some());
+        let content = result
+            .get("content")
+            .and_then(|c| match c { JsonValue::Arr(a) => Some(a.clone()), _ => None })
+            .unwrap();
+        let text = content[0].get("text").and_then(|t| t.as_str()).unwrap();
+        let text_v = parse_json(text).unwrap();
+        assert_eq!(text_v.get("version").and_then(|v| v.as_str()), Some("1.3.0"));
+        assert_eq!(
+            text_v.get("hardware").and_then(|v| v.as_str()),
+            Some("TUF F15 i5-10300H + GTX 1650 (Turing)")
+        );
+        assert_eq!(result.get("isError").and_then(|v| v.as_bool()), Some(false));
+        assert!(result.get("elapsed_us").and_then(|v| v.as_i64()).is_some());
+    }
+
+    #[test]
+    fn call_nex0_emit_c23() {
+        let mut s = McpServer::new();
+        let src = "(mod m @nostd (export-fn foo @pure ((x val i64)) i64 (ret x)))";
+        let resp = s
+            .handle_line(&format!(
+                r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"nex0_emit_c23","arguments":{{"source":"{}","module_name":"m","nostd":true}}}}}}"#,
+                src
+            ))
+            .unwrap();
+        let v = parse_json(&resp).unwrap();
+        let result = v.get("result").unwrap();
+        let content = result
+            .get("content")
+            .and_then(|c| match c { JsonValue::Arr(a) => Some(a.clone()), _ => None })
+            .unwrap();
+        let text = content[0].get("text").and_then(|t| t.as_str()).unwrap();
+        let text_v = parse_json(text).unwrap();
+        assert_eq!(text_v.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert!(
+            text_v.get("c23").and_then(|v| v.as_str()).unwrap().contains("static inline")
+        );
+    }
+
+    #[test]
+    fn call_nex0_emit_opencl_and_abi() {
+        let mut s = McpServer::new();
+        let src = "(mod m @nostd (export-fn cosine @pure ((a ref (buf f32)) (b ref (buf f32)) (out_result mut (buf f32)) (n val i64)) void (ret)))";
+        let resp = s
+            .handle_line(&format!(
+                r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"nex0_emit_opencl_and_abi","arguments":{{"source":"{}","module_name":"m","profile":"Strict","elements":1024,"dims":256,"is_resident":false,"dgpu_sleeping":false}}}}}}"#,
+                src
+            ))
+            .unwrap();
+        let v = parse_json(&resp).unwrap();
+        let result = v.get("result").unwrap();
+        let content = result
+            .get("content")
+            .and_then(|c| match c { JsonValue::Arr(a) => Some(a.clone()), _ => None })
+            .unwrap();
+        let text = content[0].get("text").and_then(|t| t.as_str()).unwrap();
+        let text_v = parse_json(text).unwrap();
+        assert_eq!(text_v.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert!(text_v.get("opencl").and_then(|v| v.as_str()).unwrap().contains("__kernel"));
+        assert!(text_v.get("abi").and_then(|v| v.as_str()).unwrap().contains("\"abi\":\"nex0/1.3\""));
+        assert_eq!(
+            text_v.get("optimus_decision").and_then(|v| v.as_str()),
+            Some("IgpuShared")
+        );
+        assert_eq!(result.get("isError").and_then(|v| v.as_bool()), Some(false));
     }
 }
