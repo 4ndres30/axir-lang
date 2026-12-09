@@ -1,0 +1,182 @@
+; NEX-0 v1.2.1 Production Kernel — tributario_sii_clp (SUITE-018 / SUITE-019)
+; Exact i64 CLP arithmetic (0 IEEE-754 error), RUT Mod 11, @soa batch (N >= 4096),
+; and discriminated union EstadoCobroMp returning LiquidacionBhe directly from (match ...)
+(mod tributario_sii_clp @nostd
+  (intent "Liquidación tributaria exacta SII Ley 21.133, validación RUT Módulo 11 y conciliación masiva Mercado Pago")
+  (invariant "bruto == retencion + liquido; 0 asignaciones en heap; 0 división por cero; paridad exacta Python/Node(koffi)/Rust(Tauri)/WASM")
+
+  (struct LiquidacionBhe
+    (bruto i64)
+    (retencion i64)
+    (liquido i64))
+
+  (struct-soa LoteBheSoA
+    (bruto i64)
+    (retencion i64)
+    (liquido i64))
+
+  (union EstadoCobroMp
+    (Pendiente i64)
+    (Aprobado i64)
+    (Reembolsado i64)
+    (Rechazado i32))
+
+  ; Liquidación individual SII Ley 21.133 (ROUND_HALF_UP exacto, ej. tasa_bps=1525 para 15.25%)
+  (export-fn calcular_bhe_sii @pure ((bruto val i64) (tasa_bps val i64)) LiquidacionBhe
+    (intent "Calcula retención y líquido exacto CLP con redondeo ROUND_HALF_UP y guardia anti-desborde")
+    (invariant "bruto == retencion + liquido")
+    (let invalido bool (or (or (<= bruto 0) (> bruto 900000000000000)) (or (<= tasa_bps 0) (>= tasa_bps 10000))))
+    (when invalido
+      (ret (struct-init LiquidacionBhe 0 0 0)))
+    (let retencion i64 (/ (+ (* bruto tasa_bps) 5000) 10000))
+    (let liquido i64 (- bruto retencion))
+    (ret (struct-init LiquidacionBhe bruto retencion liquido)))
+
+  ; Liquidación por estado Mercado Pago retornando struct directamente desde los brazos de (match ...)
+  (export-fn liquidar_estado_mp @pure ((estado val EstadoCobroMp) (tasa_bps val i64)) LiquidacionBhe
+    (intent "Liquida BHE solo si el cobro Mercado Pago está Aprobado; retorna cero en otros estados")
+    (match estado
+      (Pendiente _id (ret (struct-init LiquidacionBhe 0 0 0)))
+      (Aprobado bruto (ret (call calcular_bhe_sii bruto tasa_bps)))
+      (Reembolsado _m (ret (struct-init LiquidacionBhe 0 0 0)))
+      (Rechazado _cod (ret (struct-init LiquidacionBhe 0 0 0)))))
+
+  (export-fn crear_cobro_mp_aprobado @pure ((bruto val i64)) EstadoCobroMp
+    (ret (union-init EstadoCobroMp Aprobado bruto)))
+
+  ; Lote masivo @par + @soa (N >= 4096)
+  (export-fn liquidar_lote_bhe_soa @par
+    ((lote mut (buf LoteBheSoA)) (n val i64) (tasa_bps val i64)) i64
+    (intent "Calcula retención y líquido de N boletas en paralelo (N >= 4096) y devuelve el total líquido CLP")
+    (let tasa_ok bool (and (> tasa_bps 0) (< tasa_bps 10000)))
+    (par-for i 0 n
+      (let b_raw i64 (field lote i bruto))
+      (let ok bool (and tasa_ok (and (> b_raw 0) (<= b_raw 900000000000000))))
+      (let b i64 (if ok b_raw 0))
+      (let t i64 (if ok tasa_bps 0))
+      (let r i64 (if ok (/ (+ (* b t) 5000) 10000) 0))
+      (let l i64 (- b r))
+      (set-field lote i retencion r)
+      (set-field lote i liquido l))
+    (var total_liquido i64 0)
+    (reduce-sum total_liquido i 0 n (field lote i liquido))
+    (ret (if (> n 0) total_liquido 0)))
+
+  ; Algoritmo Módulo 11 RUT Chileno: retorna 0..9 para dígito, 10 para 'K'
+  (export-fn calcular_rut_dv_mod11 @pure ((cuerpo val i64)) i32
+    (intent "Calcula dígito verificador chileno Módulo 11 (0..9, 10 para K, -1 si inválido)")
+    (when (<= cuerpo 0)
+      (ret (i32 -1)))
+    (var x i64 cuerpo)
+    (var factor i64 2)
+    (var suma i64 0)
+    (for _step 0 19
+      (when (> x 0)
+        (let dig i64 (% x 10))
+        (set suma (+ suma (* dig factor)))
+        (set x (/ x 10))
+        (set factor (if (== factor 7) 2 (+ factor 1)))))
+    (let resto i64 (% suma 11))
+    (let dv i64 (- 11 resto))
+    (let out i64 (if (== dv 11) 0 dv))
+    (ret (i32 out)))
+
+  (struct ResultadoLiquidacionBhe
+    (bruto i64)
+    (retencion i64)
+    (liquido i64)
+    (tasa_bps i64)
+    (es_valido bool))
+
+  (struct-soa LoteBheSii
+    (monto i32)
+    (tasa_bps i32)
+    (es_juridica i32)
+    (bruto i32)
+    (retencion i32)
+    (liquido i32))
+
+  (union SolicitudBhe
+    (PersonaNatural i64)
+    (PersonaJuridica i64))
+
+  (export-fn calcular_dv_rut_mod11 @pure ((cuerpo_rut val i64)) i32
+    (intent "Alias compatible Módulo 11 para cuerpo numérico de RUT")
+    (ret (call calcular_rut_dv_mod11 cuerpo_rut)))
+
+  (export-fn validar_rut_mod11 @pure ((cuerpo_rut val i64) (dv_esperado val i32)) bool
+    (intent "Verifica rango canónico chileno [1000000, 99999999] y coincidencia exacta Módulo 11")
+    (when (or (< cuerpo_rut 1000000) (> cuerpo_rut 99999999))
+      (ret false))
+    (let dv_calc i32 (call calcular_rut_dv_mod11 cuerpo_rut))
+    (ret (== dv_calc dv_esperado)))
+
+  (export-fn tasa_bps_ley_21133 @pure ((anio_fiscal val i32)) i64
+    (intent "Resuelve la tasa legal de retención SII Ley 21.133 en puntos base (1525 <=2026, 1600 en 2027, 1700 >=2028)")
+    (when (<= anio_fiscal (i32 2026))
+      (ret 1525))
+    (when (== anio_fiscal (i32 2027))
+      (ret 1600))
+    (ret 1700))
+
+  (export-fn liquidar_bhe_sii @pure ((monto val i64) (tasa_bps val i64) (es_juridica val bool)) ResultadoLiquidacionBhe
+    (intent "Calcula bruto, retención y líquido exacto CLP con ROUND_HALF_UP para Persona Natural y Jurídica")
+    (invariant "bruto - retencion == liquido")
+    (let fuera_rango bool (or (< monto 0) (> monto 50000000)))
+    (let tasa_invalida bool (or (<= tasa_bps 0) (>= tasa_bps 10000)))
+    (when (or fuera_rango tasa_invalida)
+      (ret (struct-init ResultadoLiquidacionBhe 0 0 0 tasa_bps false)))
+    (let denom i64 (- 10000 tasa_bps))
+    (let bruto_juridica i64 (/ (+ (* (* monto 10000) 2) denom) (* 2 denom)))
+    (let bruto i64 (if es_juridica bruto_juridica monto))
+    (let retencion i64 (/ (+ (* bruto tasa_bps) 5000) 10000))
+    (let liquido i64 (- bruto retencion))
+    (ret (struct-init ResultadoLiquidacionBhe bruto retencion liquido tasa_bps true)))
+
+  (export-fn crear_solicitud_bhe @pure ((monto val i64) (es_juridica val bool)) SolicitudBhe
+    (intent "Construye unión discriminada SolicitudBhe (PersonaNatural | PersonaJuridica)")
+    (when es_juridica
+      (ret (union-init SolicitudBhe PersonaJuridica monto)))
+    (ret (union-init SolicitudBhe PersonaNatural monto)))
+
+  (export-fn resolver_bruto_solicitud_bhe @pure ((solicitud val SolicitudBhe) (tasa_bps val i64)) i64
+    (intent "Evalúa exhaustivamente PersonaNatural | PersonaJuridica y resuelve Bruto = round(Líquido / (1 - tasa)) sin división por cero")
+    (let tasa_invalida bool (or (<= tasa_bps 0) (>= tasa_bps 10000)))
+    (match solicitud
+      (PersonaNatural monto_bruto
+        (when (or tasa_invalida (or (< monto_bruto 0) (> monto_bruto 50000000)))
+          (ret 0))
+        (ret monto_bruto))
+      (PersonaJuridica monto_liquido
+        (when (or tasa_invalida (or (< monto_liquido 0) (> monto_liquido 50000000)))
+          (ret 0))
+        (let denom i64 (- 10000 tasa_bps))
+        (ret (/ (+ (* (* monto_liquido 10000) 2) denom) (* 2 denom))))))
+
+  (export-fn liquidar_bhe_union @pure ((solicitud val SolicitudBhe) (tasa_bps val i64)) ResultadoLiquidacionBhe
+    (intent "Retorna ResultadoLiquidacionBhe directamente desde los brazos exhaustivos de match SolicitudBhe")
+    (match solicitud
+      (PersonaNatural monto_bruto
+        (ret (call liquidar_bhe_sii monto_bruto tasa_bps false)))
+      (PersonaJuridica monto_liquido
+        (ret (call liquidar_bhe_sii monto_liquido tasa_bps true)))))
+
+  (export-fn liquidar_lote_bhe_sii_soa @par ((lote mut (buf LoteBheSii)) (n val i64)) void
+    (intent "Conciliación masiva SIMD/OpenCL (N >= 4096) de boletas Natural/Jurídica sobre columnas contiguas @soa")
+    (par-for i 0 n
+      (let m i64 (i64 (field lote i monto)))
+      (let t i64 (i64 (field lote i tasa_bps)))
+      (let jur i32 (field lote i es_juridica))
+      (let ok bool (and (and (>= m 0) (<= m 50000000)) (and (> t 0) (< t 10000))))
+      (let m_seg i64 (if ok m 0))
+      (let t_seg i64 (if ok t 0))
+      (let denom i64 (- 10000 t_seg))
+      (let b_jur i64 (/ (+ (* (* m_seg 10000) 2) denom) (* 2 denom)))
+      (let bruto_raw i64 (if (== jur (i32 1)) b_jur m_seg))
+      (let valido bool (and ok (<= bruto_raw 2147483647)))
+      (let bruto64 i64 (if valido bruto_raw 0))
+      (let ret64 i64 (if valido (/ (+ (* bruto64 t_seg) 5000) 10000) 0))
+      (let liq64 i64 (- bruto64 ret64))
+      (set-field lote i bruto (i32 bruto64))
+      (set-field lote i retencion (i32 ret64))
+      (set-field lote i liquido (i32 liq64)))))

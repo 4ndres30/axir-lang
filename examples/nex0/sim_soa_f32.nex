@@ -1,0 +1,28 @@
+; NEX-0 v1.1 Compute Kernel: SoA f32 Particle Integration (CPU AVX2/AVX-512 + OpenCL GPU)
+(mod sim_soa_f32 @nostd
+  (intent "Cache-optimal Structure-of-Arrays f32 particle integration for SIMD CPU and OpenCL GPU")
+  (invariant "n >= 0 and steps >= 1")
+  (struct-soa ParticleSoA
+    (x f32)
+    (y f32)
+    (vx f32)
+    (vy f32)
+    (mass f32))
+  (export-fn step_soa @par
+    ((p mut (buf ParticleSoA)) (n val i64) (steps val i64) (dt val f32)) f64
+    (intent "Advance particles and return total kinetic energy")
+    (let damping f32 (f32 0.999))
+    (for s 0 steps
+      (par-for i 0 n
+        (let vx f32 (* (field p i vx) damping))
+        (let vy f32 (* (field p i vy) damping))
+        (set-field p i vx vx)
+        (set-field p i vy vy)
+        (set-field p i x (fma vx dt (field p i x)))
+        (set-field p i y (fma vy dt (field p i y)))))
+    (var ke f64 0.0)
+    (reduce-sum ke i 0 n
+      (* 0.5 (* (f64 (field p i mass))
+                (+ (* (f64 (field p i vx)) (f64 (field p i vx)))
+                   (* (f64 (field p i vy)) (f64 (field p i vy)))))))
+    (ret ke)))

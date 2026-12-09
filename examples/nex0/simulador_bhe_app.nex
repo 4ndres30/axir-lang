@@ -1,0 +1,36 @@
+; NEX-0 v1.1 App Offline: Simulador BHE SII Ley 21.133 (Terapeutas Australes)
+(app "Simulador BHE SII — Terapeutas Australes"
+  (state
+    (var bruto i64 45000)
+    (var tasa_bps i64 1525)
+    (var retencion i64 6863)
+    (var liquido i64 38137))
+  (action calcular
+    (set retencion (/ (+ (* bruto tasa_bps) 5000) 10000))
+    (set liquido (- bruto retencion)))
+  (action tasa_2026
+    (set tasa_bps 1525)
+    (set retencion (/ (+ (* bruto tasa_bps) 5000) 10000))
+    (set liquido (- bruto retencion)))
+  (action tasa_2027
+    (set tasa_bps 1600)
+    (set retencion (/ (+ (* bruto tasa_bps) 5000) 10000))
+    (set liquido (- bruto retencion)))
+  (action tasa_2028
+    (set tasa_bps 1700)
+    (set retencion (/ (+ (* bruto tasa_bps) 5000) 10000))
+    (set liquido (- bruto retencion)))
+  (ui
+    (col
+      (title "Simulador BHE SII (Ley 21.133)")
+      (text "Cálculo exacto en CLP enteros sin conexión (Castro, Chiloé).")
+      (card
+        (input "Monto Bruto CLP" bruto)
+        (metric "Tasa Retención (bps)" tasa_bps)
+        (metric "Retención SII CLP" retencion)
+        (metric "Líquido a Recibir CLP" liquido))
+      (row
+        (btn "Calcular" calcular)
+        (btn "2026 (15.25%)" tasa_2026)
+        (btn "2027 (16.00%)" tasa_2027)
+        (btn "2028 (17.00%)" tasa_2028)))))

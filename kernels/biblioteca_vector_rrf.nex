@@ -1,0 +1,46 @@
+; NEX-0 v1.2.1 Production Kernel — biblioteca_vector_rrf (SUITE-028 / SUITE-036 Offline Chiloé)
+; Producto punto / similitud coseno @par sobre embeddings normalizados + filtro area/nivel + RRF k=60
+(mod biblioteca_vector_rrf @nostd
+  (intent "Búsqueda semántica offline 768d con filtro de área/nivel P|T y fusión Reciprocal Rank Fusion (k=60)")
+  (invariant "Compatible con PersistentSoAArena en GTX 1650 (<1 ms), inmune a NaN/Inf/lotes vacíos y fallback CPU AVX2+FMA")
+
+  ; Kernel @par sobre matriz plana (n_docs * dim) + filtros de acceso (nivel_max: 0=Paciente, 1=Terapeuta)
+  ; out_scores recibe el prefijo _Out_ en TypeScript koffi
+  (export-fn buscar_coseno_filtrado @par
+    ((corpus ref (buf f32))
+     (query ref (buf f32))
+     (area_doc ref (buf i32))
+     (nivel_doc ref (buf i32))
+     (out_scores mut (buf f32))
+     (n_docs val i64)
+     (dim val i64)
+     (area_filtro val i32)
+     (nivel_max val i32)) i64
+    (par-for i 0 n_docs
+      (let ok_nivel bool (<= (load nivel_doc i) nivel_max))
+      (let ok_area bool (or (== area_filtro (i32 -1)) (== (load area_doc i) area_filtro)))
+      (var sc f32 (f32 -2.0))
+      (when (and ok_nivel ok_area)
+        (var acc f32 (f32 0.0))
+        (when (> dim 0)
+          (let base i64 (* i dim))
+          (for d 0 dim
+            (let idx i64 (+ base d))
+            (let c_raw f32 (load corpus idx))
+            (let q_raw f32 (load query d))
+            (let c_ok bool (and (>= c_raw (f32 -1e18)) (<= c_raw (f32 1e18))))
+            (let q_ok bool (and (>= q_raw (f32 -1e18)) (<= q_raw (f32 1e18))))
+            (let c f32 (if c_ok c_raw (f32 0.0)))
+            (let q f32 (if q_ok q_raw (f32 0.0)))
+            (set acc (fma c q acc))))
+        (set sc acc))
+      (store out_scores i sc))
+    (ret (if (> n_docs 0) n_docs 0)))
+
+  ; Fusión Reciprocal Rank Fusion (k = 60) entre ranking vectorial y ranking léxico FTS5
+  (export-fn fusionar_rrf_k60 @pure ((rank_vec val i32) (rank_lex val i32)) f32
+    (let ok_v bool (and (> rank_vec (i32 0)) (<= rank_vec (i32 1000000000))))
+    (let ok_l bool (and (> rank_lex (i32 0)) (<= rank_lex (i32 1000000000))))
+    (let sv f32 (if ok_v (/ (f32 1.0) (f32 (+ (i32 60) rank_vec))) (f32 0.0)))
+    (let sl f32 (if ok_l (/ (f32 1.0) (f32 (+ (i32 60) rank_lex))) (f32 0.0)))
+    (ret (+ sv sl))))

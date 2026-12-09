@@ -1,0 +1,43 @@
+#AXIR-MAP v1
+M biblioteca_vector_rrf  [@nostd] uses: inv:1
+F buscar_coseno_filtrado par  [@export] [L9:L38] (corpus:buf(f32),query:buf(f32),area_doc:buf(i32),nivel_doc:buf(i32),out_scores:buf(f32),n_docs:i64,dim:i64,area_filtro:i32,nivel_max:i32)->i64 deps: hash:0000b0e0
+F fusionar_rrf_k60 pure  [@export] [L41:L46] (rank_vec:i32,rank_lex:i32)->f32 deps: hash:0000f85c
+M clinica_metricas_live  [@nostd] uses: inv:1
+S ResultadoMedicionLive  [L7:L11] fields:4
+S LoteMedicionLive  @soa [L13:L21] fields:8
+F valor_abs_f64 pure  [L23:L25] (x:f64)->f64 deps: hash:00007eb4
+F raiz_cuadrada_f64 pure  [@export] [L27:L43] (x:f64)->f64 deps: hash:00004747
+F evaluar_medicion_live pure  [@export] [L45:L65] (valor_actual:f64,valor_previo:f64,escala:i32,tiene_previo:bool)->ResultadoMedicionLive deps:valor_abs_f64 hash:00000a14
+F evaluar_lote_mediciones_soa par  [@export] [L68:L101] (lote:buf(LoteMedicionLive),n:i64)->void deps: hash:0000b97b
+F correlacion_pearson_series pure  [@export] [L103:L136] (serie_x:buf(f64),serie_y:buf(f64),n:i64)->f64 deps:raiz_cuadrada_f64 hash:000026f8
+M dsp_vad_pre  [@nostd] uses: inv:1
+S MetricasTramaVad  [L8:L12] fields:4
+U EstadoVad [L16:L20] variants:4
+F evaluar_trama_vad pure  [@export] [L23:L51] (muestras:buf(f32),n:i64,piso_energia:f32)->MetricasTramaVad deps: hash:0000e010
+F transicionar_vad pure  [@export] [L54:L75] (actual:EstadoVad,p_voz:f32,tramas_preroll:i32,tramas_cola_max:i32)->EstadoVad deps: hash:0000cc2a
+F crear_estado_vad_silencio pure  [@export] [L77:L78] ()->EstadoVad deps: hash:0000c93c
+M tributario_sii_clp  [@nostd] uses: inv:1
+S LiquidacionBhe  [L8:L11] fields:3
+S LoteBheSoA  @soa [L13:L16] fields:3
+S ResultadoLiquidacionBhe  [L84:L89] fields:5
+S LoteBheSii  @soa [L91:L97] fields:6
+U EstadoCobroMp [L18:L22] variants:4
+U SolicitudBhe [L99:L101] variants:2
+F calcular_bhe_sii pure  [@export] [L25:L33] (bruto:i64,tasa_bps:i64)->LiquidacionBhe deps: hash:000069b3
+F liquidar_estado_mp pure  [@export] [L36:L42] (estado:EstadoCobroMp,tasa_bps:i64)->LiquidacionBhe deps:calcular_bhe_sii hash:00002f8f
+F crear_cobro_mp_aprobado pure  [@export] [L44:L45] (bruto:i64)->EstadoCobroMp deps: hash:0000bd93
+F liquidar_lote_bhe_soa par  [@export] [L48:L63] (lote:buf(LoteBheSoA),n:i64,tasa_bps:i64)->i64 deps: hash:0000e8f8
+F calcular_rut_dv_mod11 pure  [@export] [L66:L82] (cuerpo:i64)->i32 deps: hash:0000cad4
+F calcular_dv_rut_mod11 pure  [@export] [L103:L105] (cuerpo_rut:i64)->i32 deps:calcular_rut_dv_mod11 hash:00007434
+F validar_rut_mod11 pure  [@export] [L107:L112] (cuerpo_rut:i64,dv_esperado:i32)->bool deps:calcular_rut_dv_mod11 hash:000050b3
+F tasa_bps_ley_21133 pure  [@export] [L114:L120] (anio_fiscal:i32)->i64 deps: hash:00009298
+F liquidar_bhe_sii pure  [@export] [L122:L134] (monto:i64,tasa_bps:i64,es_juridica:bool)->ResultadoLiquidacionBhe deps: hash:0000355b
+F crear_solicitud_bhe pure  [@export] [L136:L140] (monto:i64,es_juridica:bool)->SolicitudBhe deps: hash:00006a21
+F resolver_bruto_solicitud_bhe pure  [@export] [L142:L154] (solicitud:SolicitudBhe,tasa_bps:i64)->i64 deps: hash:0000227c
+F liquidar_bhe_union pure  [@export] [L156:L162] (solicitud:SolicitudBhe,tasa_bps:i64)->ResultadoLiquidacionBhe deps:liquidar_bhe_sii hash:00007d80
+F liquidar_lote_bhe_sii_soa par  [@export] [L164:L182] (lote:buf(LoteBheSii),n:i64)->void deps: hash:0000ea7f
+M utf8_guardias_clinicas  [@nostd] uses: inv:1
+S ReporteAuditoriaUtf8  [L7:L12] fields:5
+F contar_palabras_utf8 pure  [@export] [L15:L32] (texto:buf(u8),len:i64)->i64 deps: hash:0000a170
+F auditar_bytes_utf8 pure  [@export] [L39:L67] (texto:buf(u8),len:i64)->ReporteAuditoriaUtf8 deps: hash:00000227
+F es_ficha_exportable pure  [@export] [L69:L70] (rep:ReporteAuditoriaUtf8)->bool deps: hash:0000c8c2

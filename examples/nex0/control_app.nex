@@ -1,0 +1,23 @@
+; NEX-0 v1.1 Universal App (Web/Mobile PWA + Standalone Native Binary)
+(app "NEX-0 v1.1 Control Panel"
+  (state
+    (var count i64 0)
+    (var step i64 5)
+    (var note str "Listo"))
+  (action inc (set count (+ count step)))
+  (action dec (set count (- count step)))
+  (action dbl (set count (* count 2)))
+  (action reset (set count 0))
+  (ui
+    (col
+      (title "NEX-0 v1.1 // App Universal")
+      (text "Un solo archivo .nex compilado a Web/Movil PWA y binario nativo sin Python.")
+      (card
+        (metric "Contador activo" count)
+        (metric "Paso actual" step)
+        (input "Nota de sesion" note))
+      (row
+        (btn "- Restar" dec)
+        (btn "+ Sumar" inc)
+        (btn "x2 Duplicar" dbl)
+        (btn "Reiniciar" reset)))))
