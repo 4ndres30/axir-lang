@@ -152,28 +152,10 @@ fn span_of_symbol_in_source(m: &ModuleIr, symbol: &str) -> Option<Span> {
 }
 
 /// Línea de inicio y fin (1-based) a partir de byte offsets en `raw_source`.
+/// Cuenta saltos de línea estrictamente antes de `start` y `end`.
 fn byte_range_to_lines(source: &str, start: usize, end: usize) -> (usize, usize) {
-    let mut start_line = 1usize;
-    let mut end_line = 1usize;
-    let mut cur = 0usize;
-    for (i, ch) in source.char_indices() {
-        if cur >= start && start_line == 1 {
-            // start_line ya se fija al primer salto de linea antes de start.
-        }
-        if ch == '\n' {
-            let line_end = cur + 1;
-            if line_end <= start {
-                start_line += 1;
-            }
-            if line_end <= end {
-                end_line += 1;
-            }
-        }
-        cur = i + 1;
-    }
-    // Ajuste: contar saltos de linea estrictamente antes de start/end.
-    start_line = 1 + source[..start.min(source.len())].matches('\n').count();
-    end_line = 1 + source[..end.min(source.len())].matches('\n').count();
+    let start_line = 1 + source[..start.min(source.len())].matches('\n').count();
+    let end_line = 1 + source[..end.min(source.len())].matches('\n').count();
     (start_line, end_line)
 }
 
@@ -322,7 +304,7 @@ pub fn patch_symbol_transactional(
             fix_hint: "Verifique la ruta del archivo".to_string(),
         }])?;
 
-    let mut m = parse_module(&original, path.file_name().unwrap_or_default().to_string_lossy().as_ref())
+    let m = parse_module(&original, path.file_name().unwrap_or_default().to_string_lossy().as_ref())
         .map_err(|e| vec![e])?;
 
     let span = span_of_symbol_in_source(&m, symbol)
@@ -381,14 +363,23 @@ pub fn patch_symbol_transactional(
         }]
     })?;
 
-    Ok(patched_source)
+    // Devolver el nuevo sig_hash del simbolo parcheado.
+    let new_hash = if let Some(f) = patched_m.fns.iter().find(|f| f.name == symbol) {
+        sig_hash_of_fn(f)
+    } else if let Some(s) = patched_m.structs.iter().find(|s| s.name == symbol) {
+        fnv1a_8hex(&format!("struct {} fields:{}", s.name, s.fields.len()))
+    } else if let Some(u) = patched_m.unions.iter().find(|u| u.name == symbol) {
+        fnv1a_8hex(&format!("union {} variants:{}", u.name, u.variants.len()))
+    } else {
+        String::new()
+    };
+    Ok(new_hash)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ast::ModuleIr;
-    use std::path::PathBuf;
 
     /// Lee un kernel desde ../../kernels/<name>.nex relativo al crate.
     fn read_kernel(name: &str) -> String {
