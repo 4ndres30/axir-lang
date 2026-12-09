@@ -8,6 +8,7 @@
 //! WASM SIMD128, NextZero OS (@nostd).
 //!
 //! Módulos del núcleo NEX-0.
+pub mod ai_map;
 pub mod ast;
 pub mod lexer;
 pub mod parser;
