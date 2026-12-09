@@ -3,5 +3,12 @@
 version = 4
 
 [[package]]
+name = "nex0-codegen"
+version = "0.1.0"
+dependencies = [
+ "nex0-core",
+]
+
+[[package]]
 name = "nex0-core"
 version = "0.1.0"
