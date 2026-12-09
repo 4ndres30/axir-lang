@@ -42,21 +42,21 @@ fn emit_header(nostd_freestanding: bool) -> String {
         s.push_str("#include <stdint.h>\n");
         s.push_str("#include <stdbool.h>\n");
         s.push_str("#include <stddef.h>\n");
-        s.push_str("\n");
+        s.push('\n');
         s.push_str("/* fma sin fuga a libm: baja a ((a)*(b)+(c)) salvo que el target tenga FMA nativo. */\n");
         s.push_str("#if !defined(__FMA__) && !defined(__ARM_FEATURE_FMA)\n");
         s.push_str("  #define _nx_fma_raw(a, b, c) ((a) * (b) + (c))\n");
         s.push_str("#else\n");
         s.push_str("  #define _nx_fma_raw(a, b, c) __builtin_fma(a, b, c)\n");
         s.push_str("#endif\n");
-        s.push_str("\n");
+        s.push('\n');
     } else {
         s.push_str("// Modo host: libm disponible, OpenMP activo para @par.\n");
         s.push_str("#include <stdint.h>\n");
         s.push_str("#include <stdbool.h>\n");
         s.push_str("#include <stddef.h>\n");
         s.push_str("#include <math.h>\n");
-        s.push_str("\n");
+        s.push('\n');
     }
     s
 }
@@ -363,16 +363,16 @@ fn emit_stmt(stmt: &SExpr, indent: usize, freestanding: bool, effect: &str) -> S
                                         break;
                                     }
                                 }
-                                for bi in 1..bind_end {
-                                    let bname = atom_name(&aitems[bi]);
+                                for item in aitems.iter().take(bind_end).skip(1) {
+                                    let bname = atom_name(item);
                                     // Tipo de enlace por defecto int64_t (conversión implícita válida desde cualquier miembro de union).
                                     s.push_str(&format!(
                                         "{}    int64_t {} = {}.v.{};\n",
                                         pad, bname, scrut, vname
                                     ));
                                 }
-                                for bi in bind_end..aitems.len() {
-                                    s.push_str(&emit_stmt(&aitems[bi], indent + 2, freestanding, effect));
+                                for item in aitems.iter().skip(bind_end) {
+                                    s.push_str(&emit_stmt(item, indent + 2, freestanding, effect));
                                 }
                                 s.push_str(&format!("{}    break;\n{}}}\n", pad, pad));
                             }
@@ -556,11 +556,11 @@ fn binop_expr(items: &[SExpr], op: &str, _freestanding: bool) -> String {
         return "0".into();
     }
     let mut s = String::new();
-    s.push_str("(");
+    s.push('(');
     s.push_str(&emit_expr(&items[0], false));
     s.push_str(&format!(" {} ", op));
     s.push_str(&emit_expr(&items[1], false));
-    s.push_str(")");
+    s.push(')');
     s
 }
 

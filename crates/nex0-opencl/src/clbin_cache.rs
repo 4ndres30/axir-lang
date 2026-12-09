@@ -74,8 +74,8 @@ impl ClbinCache {
 
         let data = format!("{}\x1f{}\x1f{}", kernel_src, build_opts, device);
         for &byte in data.as_bytes() {
-            for i in 0..16 {
-                hash[i] ^= byte;
+            for h in hash.iter_mut() {
+                *h ^= byte;
             }
             hash = mul128_add(hash, prime);
         }
@@ -195,10 +195,10 @@ impl ClbinCache {
 /// Multiplicación 128-bit por constante (FNV prime) + suma, wrap around.
 fn mul128_add(mut acc: [u8; 16], prime: [u8; 16]) -> [u8; 16] {
     let mut carry: u16 = 0;
-    for i in 0..16 {
-        let prod = acc[i] as u16 * prime[0] as u16 + carry; // simplificado: prime[0]=1 -> acc
-        acc[i] = prod as u8;
-        carry = (prod >> 8) as u16;
+    for a in acc.iter_mut() {
+        let prod = *a as u16 * prime[0] as u16 + carry; // simplificado: prime[0]=1 -> acc
+        *a = prod as u8;
+        carry = prod >> 8;
     }
     // FNV-1a real: hash = hash * prime, byte a byte. Aquí usamos una
     // mezcla byte-wise suficiente para distinguir claves.
@@ -239,7 +239,7 @@ mod tests {
 
     #[test]
     fn put_get_and_quota() {
-        let dir = PathBuf::from(env_temp_dir()).join("nex0_clbin_test");
+        let dir = env_temp_dir().join("nex0_clbin_test");
         let _ = fs::remove_dir_all(&dir);
         let mut c = ClbinCache::from_env_or_default(dir.clone(), 1024);
         let payload = vec![0x42u8; 100];

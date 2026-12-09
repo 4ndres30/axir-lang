@@ -95,7 +95,7 @@ impl<'a> VerifyCtx<'a> {
         let dup = self
             .scopes
             .last_mut()
-            .map_or(false, |scope| scope.iter().any(|(n, _, _)| n == name));
+            .is_some_and(|scope| scope.iter().any(|(n, _, _)| n == name));
         if dup {
             self.push_error(
                 E_DUP_SYMBOL,
@@ -157,11 +157,10 @@ fn check_function(ctx: &mut VerifyCtx, f: &FnIr) {
         let ty = p.ty.clone();
         let mutable = p.mode == "mut";
         ctx.declare_var(&p.name, mutable, ty.clone(), &p.span);
-        if mutable {
-            if let NxType::Buf(_) = &ty {
+        if mutable
+            && let NxType::Buf(_) = &ty {
                 ctx.declare_mut_buf(&p.name);
             }
-        }
     }
     // f) No-aliasing: un parametro `mut (buf ...)` junto a otro `ref`/`mut`
     // (buf ...) en la misma fn. Se aplica cuando hay exactamente 2 parametros
@@ -286,9 +285,9 @@ fn check_statement(ctx: &mut VerifyCtx, stmt: &SExpr) {
                     }
                 }
                 // d) si estamos dentro de par-for, prohibir set sobre var externa.
-                if ctx.inside_par_for {
-                    if let Some(name) = atom_sym(&items[1]) {
-                        if is_var_declared_outside_par_for(ctx, &name) {
+                if ctx.inside_par_for
+                    && let Some(name) = atom_sym(&items[1])
+                        && is_var_declared_outside_par_for(ctx, &name) {
                             ctx.push_error(
                                 E_PAR_DATA_RACE,
                                 format!(
@@ -297,8 +296,6 @@ fn check_statement(ctx: &mut VerifyCtx, stmt: &SExpr) {
                                 items[1].span(),
                             );
                         }
-                    }
-                }
             }
         }
         "store" => {
@@ -311,8 +308,8 @@ fn check_statement(ctx: &mut VerifyCtx, stmt: &SExpr) {
                 );
             }
             // (store buf index value) -- g) solo mut (buf ...)
-            if items.len() >= 4 {
-                if let Some(name) = atom_sym(&items[1]) {
+            if items.len() >= 4
+                && let Some(name) = atom_sym(&items[1]) {
                     let _ = infer_type(ctx, &items[2]);
                     let _ = infer_type(ctx, &items[3]);
                     if !ctx.is_mut_buf(&name) {
@@ -323,20 +320,18 @@ fn check_statement(ctx: &mut VerifyCtx, stmt: &SExpr) {
                         );
                     }
                 }
-            }
         }
         "set-field" => {
             // (set-field buf index field value)
             if items.len() >= 5 {
-                if let Some(name) = atom_sym(&items[1]) {
-                    if !ctx.is_mut_buf(&name) {
+                if let Some(name) = atom_sym(&items[1])
+                    && !ctx.is_mut_buf(&name) {
                         ctx.push_error(
                             E_IMMUTABLE_BUF,
                             format!("`set-field` sobre buffer no mut '{name}'"),
                             items[1].span(),
                         );
                     }
-                }
                 for arg in &items[2..5] {
                     let _ = infer_type(ctx, arg);
                 }
@@ -427,18 +422,16 @@ fn check_statement(ctx: &mut VerifyCtx, stmt: &SExpr) {
                     }
                     _ => None,
                 };
-                if let Some(u_name) = u_name {
-                    if let Some(u) = ctx.module.unions.iter().find(|u| u.name == u_name) {
+                if let Some(u_name) = u_name
+                    && let Some(u) = ctx.module.unions.iter().find(|u| u.name == u_name) {
                         let mut covered: std::collections::HashSet<String> =
                             std::collections::HashSet::new();
                         for arm in &items[2..] {
-                            if let SExpr::List { items: aitems, .. } = arm {
-                                if let Some(first) = aitems.first() {
-                                    if let Some(vname) = atom_sym(first) {
+                            if let SExpr::List { items: aitems, .. } = arm
+                                && let Some(first) = aitems.first()
+                                    && let Some(vname) = atom_sym(first) {
                                         covered.insert(vname);
                                     }
-                                }
-                            }
                         }
                         for v in &u.variants {
                             if !covered.contains(&v.name) {
@@ -453,7 +446,6 @@ fn check_statement(ctx: &mut VerifyCtx, stmt: &SExpr) {
                             }
                         }
                     }
-                }
                 for arm in &items[2..] {
                     check_match_arm(ctx, arm);
                 }
@@ -506,11 +498,10 @@ fn has_ret_anywhere(body: &[SExpr]) -> bool {
         if is_ret_stmt(stmt) {
             return true;
         }
-        if let SExpr::List { items, .. } = stmt {
-            if has_ret_anywhere(items) {
+        if let SExpr::List { items, .. } = stmt
+            && has_ret_anywhere(items) {
                 return true;
             }
-        }
     }
     false
 }
@@ -551,8 +542,8 @@ fn check_call(ctx: &mut VerifyCtx, call: &SExpr) {
     };
 
     // c) @pure no puede invocar @par.
-    if let Some(current) = ctx.current_fn {
-        if current.effect == "pure" && callee.effect == "par" {
+    if let Some(current) = ctx.current_fn
+        && current.effect == "pure" && callee.effect == "par" {
             ctx.push_error(
                 E_PURE_CALLS_PAR,
                 format!(
@@ -562,7 +553,6 @@ fn check_call(ctx: &mut VerifyCtx, call: &SExpr) {
                 call.span(),
             );
         }
-    }
 
     // f) No-aliasing: mismo identificador de buffer en un parametro `mut` y en otro `ref`/`mut`.
     // Recoleccion de argumentos que son identificadores de buffer y su modo del parametro callee.
@@ -577,8 +567,8 @@ fn check_call(ctx: &mut VerifyCtx, call: &SExpr) {
     }
     for (i, name) in &buf_arg_positions {
         let param_mode = callee_params.get(*i).map(|p| p.mode.as_str());
-        if let Some(mode) = param_mode {
-            if mode == "mut" {
+        if let Some(mode) = param_mode
+            && mode == "mut" {
                 // Buscar otro argumento con mismo nombre en parametro ref o mut.
                 for (j, name2) in &buf_arg_positions {
                     if *i == *j {
@@ -586,8 +576,8 @@ fn check_call(ctx: &mut VerifyCtx, call: &SExpr) {
                     }
                     if name == name2 {
                         let param_mode2 = callee_params.get(*j).map(|p| p.mode.as_str());
-                        if let Some(mode2) = param_mode2 {
-                            if mode2 == "ref" || mode2 == "mode" || mode2 == "mut" {
+                        if let Some(mode2) = param_mode2
+                            && (mode2 == "ref" || mode2 == "mode" || mode2 == "mut") {
                                 ctx.push_error(
                                     E_ALIAS_MUT_BUF,
                                     format!(
@@ -597,11 +587,9 @@ fn check_call(ctx: &mut VerifyCtx, call: &SExpr) {
                                     call.span(),
                                 );
                             }
-                        }
                     }
                 }
             }
-        }
     }
 }
 
@@ -683,8 +671,8 @@ fn infer_type(ctx: &mut VerifyCtx, sexpr: &SExpr) -> InferResult {
                 "if" => {
                     // (if cond then else): tipo = unificacion de then/else.
                     let _ = infer_type(ctx, &items[1])?;
-                    let t1 = infer_type(ctx, &items.get(2).unwrap_or(&items[0]))?;
-                    let t2 = infer_type(ctx, &items.get(3).unwrap_or(&items[0]))?;
+                    let t1 = infer_type(ctx, items.get(2).unwrap_or(&items[0]))?;
+                    let t2 = infer_type(ctx, items.get(3).unwrap_or(&items[0]))?;
                     unify_types(&t1, &t2, span)
                 }
                 "when" => Ok(NxType::Void),
@@ -747,18 +735,17 @@ fn infer_type(ctx: &mut VerifyCtx, sexpr: &SExpr) -> InferResult {
                     // buffers mut/ref incluso cuando la llamada esta anidada
                     // dentro de una expresion (ej. (ret (call foo x))).
                     check_call(ctx, sexpr);
-                    if items.len() >= 2 {
-                        if let SExpr::Atom {
+                    if items.len() >= 2
+                        && let SExpr::Atom {
                             kind: crate::ast::AtomKind::Sym,
                             val,
                             ..
                         } = &items[1]
-                        {
-                            if let Some(f) = ctx.resolve_fn(val) {
+                            && let Some(f) = ctx.resolve_fn(val) {
                                 // c) @pure no puede invocar @par (captura calls anidadas,
                                 // p. ej. dentro de `ret`, que check_statement no ve como statement).
-                                if let Some(current) = ctx.current_fn {
-                                    if current.effect == "pure" && f.effect == "par" {
+                                if let Some(current) = ctx.current_fn
+                                    && current.effect == "pure" && f.effect == "par" {
                                         ctx.push_error(
                                             E_PURE_CALLS_PAR,
                                             format!(
@@ -768,11 +755,8 @@ fn infer_type(ctx: &mut VerifyCtx, sexpr: &SExpr) -> InferResult {
                                             sexpr_span(sexpr),
                                         );
                                     }
-                                }
                                 return Ok(f.ret_type.clone());
                             }
-                        }
-                    }
                     Ok(NxType::Void)
                 }
                 "fma" => {
@@ -788,8 +772,8 @@ fn infer_type(ctx: &mut VerifyCtx, sexpr: &SExpr) -> InferResult {
                     Ok(t.unwrap_or(NxType::F32))
                 }
                 "struct-init" => {
-                    if items.len() >= 2 {
-                        if let SExpr::Atom {
+                    if items.len() >= 2
+                        && let SExpr::Atom {
                             kind: crate::ast::AtomKind::Sym,
                             val,
                             ..
@@ -797,12 +781,11 @@ fn infer_type(ctx: &mut VerifyCtx, sexpr: &SExpr) -> InferResult {
                         {
                             return Ok(NxType::Struct(val.clone()));
                         }
-                    }
                     Ok(NxType::Struct(String::new()))
                 }
                 "union-init" => {
-                    if items.len() >= 2 {
-                        if let SExpr::Atom {
+                    if items.len() >= 2
+                        && let SExpr::Atom {
                             kind: crate::ast::AtomKind::Sym,
                             val,
                             ..
@@ -810,7 +793,6 @@ fn infer_type(ctx: &mut VerifyCtx, sexpr: &SExpr) -> InferResult {
                         {
                             return Ok(NxType::Union(val.clone()));
                         }
-                    }
                     Ok(NxType::Union(String::new()))
                 }
                 "field" => {
@@ -825,8 +807,8 @@ fn infer_type(ctx: &mut VerifyCtx, sexpr: &SExpr) -> InferResult {
                         {
                             return Ok(NxType::Struct(val.clone()));
                         }
-                    } else if items.len() >= 3 {
-                        if let Some(SExpr::Atom {
+                    } else if items.len() >= 3
+                        && let Some(SExpr::Atom {
                             kind: crate::ast::AtomKind::Sym,
                             val,
                             ..
@@ -834,25 +816,20 @@ fn infer_type(ctx: &mut VerifyCtx, sexpr: &SExpr) -> InferResult {
                         {
                             return Ok(NxType::Struct(val.clone()));
                         }
-                    }
                     Ok(NxType::Struct(String::new()))
                 }
                 "load" => {
                     // (load buf index): tipo interno del buf.
-                    if items.len() >= 3 {
-                        if let SExpr::Atom {
+                    if items.len() >= 3
+                        && let SExpr::Atom {
                             kind: crate::ast::AtomKind::Sym,
                             val,
                             ..
                         } = &items[1]
-                        {
-                            if let Some((_mutable, ty)) = ctx.resolve_var(val) {
-                                if let NxType::Buf(inner) = &ty {
+                            && let Some((_mutable, ty)) = ctx.resolve_var(val)
+                                && let NxType::Buf(inner) = &ty {
                                     return Ok((**inner).clone());
                                 }
-                            }
-                        }
-                    }
                     Ok(NxType::F32)
                 }
                 // Casts: (i32 x) (i64 x) (f32 x) (f64 x) (f16 x) (i8 x) (u8 x)
@@ -950,12 +927,10 @@ fn parse_nx_type_from_sexpr(sexpr: &SExpr) -> Result<NxType, Diagnostic> {
                 val,
                 ..
             }) = items.first()
-            {
-                if val == "buf" && items.len() >= 2 {
+                && val == "buf" && items.len() >= 2 {
                     let inner = parse_nx_type_from_sexpr(&items[1])?;
                     return Ok(NxType::Buf(Box::new(inner)));
                 }
-            }
             Err(diag(
                 E_TYPE_ERROR,
                 "Tipo invalido en declaracion".to_string(),

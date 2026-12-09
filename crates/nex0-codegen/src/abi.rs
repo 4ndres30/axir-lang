@@ -127,9 +127,9 @@ pub fn emit_abi_json(m: &ModuleIr) -> String {
         if i > 0 {
             out.push(',');
         }
-        out.push_str("\"");
+        out.push('"');
         out.push_str(&json_escape(t));
-        out.push_str("\"");
+        out.push('"');
     }
     out.push_str("],\"fns\":[");
     for (fi, f) in m.fns.iter().enumerate() {

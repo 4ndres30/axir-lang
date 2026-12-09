@@ -11,13 +11,13 @@ use nex0_core::ast::*;
 /// - Struct `packed`  → `#[repr(C, packed)]` sin `#[derive(Debug)]`.
 /// - Struct normal   → `#[repr(C)]` + `#[derive(Debug, Clone, Copy)]`.
 /// - Union           → `#[repr(C)] pub struct <Name> { tag: i32, payload: <Name>Payload }`
-///                    + `#[repr(C)] pub union <Name>Payload`.
+///  + `#[repr(C)] pub union <Name>Payload`.
 /// - Bloque `extern "C"` con `nex0_active_simd_bits()` y cada `export-fn`.
 pub fn emit_rust_ffi(m: &ModuleIr) -> String {
     let mut out = String::new();
     out.push_str("// Rust FFI bindings generadas por nex0-codegen (NEX-0 v1.3.0).\n");
     out.push_str("#![allow(non_camel_case_types, non_snake_case, dead_code, unused)]\n");
-    out.push_str("\n");
+    out.push('\n');
 
     // Structs
     for s in &m.structs {

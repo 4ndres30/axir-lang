@@ -22,9 +22,9 @@ pub fn probe_opencl() -> OpenClProbe {
     #[cfg(target_os = "linux")]
     {
         unsafe {
-            let handle = dlopen(b"libOpenCL.so.1\0".as_ptr());
+            let handle = dlopen(c"libOpenCL.so.1".as_ptr() as *const u8);
             let handle = if handle.is_null() {
-                dlopen(b"libOpenCL.so\0".as_ptr())
+                dlopen(c"libOpenCL.so".as_ptr() as *const u8)
             } else {
                 handle
             };
@@ -32,7 +32,7 @@ pub fn probe_opencl() -> OpenClProbe {
                 return OpenClProbe::Unavailable;
             }
             // Intentar resolver un símbolo representativo para confirmar ICD.
-            let _ = dlsym(handle, b"clGetPlatformIDs\0".as_ptr());
+            let _ = dlsym(handle, c"clGetPlatformIDs".as_ptr() as *const u8);
             dlclose(handle);
             OpenClProbe::Available
         }

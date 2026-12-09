@@ -75,17 +75,15 @@ fn nx_type_name(ty: &crate::ast::NxType) -> Option<String> {
 fn transitive_types_of_fn(f: &FnIr) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for p in &f.params {
-        if let Some(n) = nx_type_name(&p.ty) {
-            if !out.contains(&n) {
+        if let Some(n) = nx_type_name(&p.ty)
+            && !out.contains(&n) {
                 out.push(n);
             }
-        }
     }
-    if let Some(n) = nx_type_name(&f.ret_type) {
-        if !out.contains(&n) {
+    if let Some(n) = nx_type_name(&f.ret_type)
+        && !out.contains(&n) {
             out.push(n);
         }
-    }
     out
 }
 
@@ -109,18 +107,15 @@ fn collect_callees(sexpr: &crate::ast::SExpr, out: &mut Vec<String>) {
                 val,
                 ..
             } if val == "call");
-            if is_call && items.len() >= 2 {
-                if let crate::ast::SExpr::Atom {
+            if is_call && items.len() >= 2
+                && let crate::ast::SExpr::Atom {
                     kind: crate::ast::AtomKind::Sym,
                     val,
                     ..
                 } = &items[1]
-                {
-                    if !out.contains(val) {
+                    && !out.contains(val) {
                         out.push(val.clone());
                     }
-                }
-            }
             for item in &items[1..] {
                 collect_callees(item, out);
             }
@@ -240,10 +235,9 @@ pub fn slice_symbol(m: &ModuleIr, symbol: &str) -> Option<SymbolSlice> {
         ("fn".to_string(), f.span.clone(), sig_hash_of_fn(f))
     } else if let Some(s) = m.structs.iter().find(|s| s.name == symbol) {
         ("struct".to_string(), s.span.clone(), String::new())
-    } else if let Some(u) = m.unions.iter().find(|u| u.name == symbol) {
-        ("union".to_string(), u.span.clone(), String::new())
     } else {
-        return None;
+        let u = m.unions.iter().find(|u| u.name == symbol)?;
+        ("union".to_string(), u.span.clone(), String::new())
     };
 
     let source = m.raw_source[span.start..span.end].to_string();
@@ -338,7 +332,7 @@ pub fn patch_symbol_transactional(
     }
 
     // Verificar estatica antes de escribir.
-    verify_module(&patched_m).map_err(|d| d)?;
+    verify_module(&patched_m)?;
 
     // Escribir a <path>.tmp y renombrar (atomic en el mismo filesystem).
     let tmp_path = path.with_extension("tmp");
@@ -433,7 +427,7 @@ mod tests {
     }
 
     /// 2) slice_symbol sobre tributario_sii_clp: `calcular_bhe_sii` tiene a
-    /// `liquidar_estado_mp` en callers.
+    ///    `liquidar_estado_mp` en callers.
     #[test]
     fn slice_symbol_tributario_calcular_bhe_sii_callers() {
         let src = read_kernel("tributario_sii_clp");
@@ -449,7 +443,7 @@ mod tests {
     }
 
     /// 3) patch_symbol_transactional en ../../.cache/tmp/test_patch.nex:
-    /// parche valido y rollback byte-exacto ante parche con E_PURE_CALLS_PAR.
+    ///    parche valido y rollback byte-exacto ante parche con E_PURE_CALLS_PAR.
     #[test]
     fn patch_symbol_transactional_valid_and_rollback() {
         std::fs::create_dir_all(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

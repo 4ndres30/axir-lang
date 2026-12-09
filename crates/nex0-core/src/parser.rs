@@ -161,14 +161,14 @@ pub fn parse_module(src: &str, default_name: &str) -> Result<ModuleIr, Diagnosti
     let (_mod_span, name, nostd, body) = match first {
         SExpr::List { items, span } => {
             if items.is_empty() {
-                return Err(diag("E_EMPTY_MOD", "Lista (mod) vacia".to_string(), &span.clone()));
+                return Err(diag("E_EMPTY_MOD", "Lista (mod) vacia".to_string(), span.clone()));
             }
             match &items[0] {
                 SExpr::Atom { kind: crate::ast::AtomKind::Sym, val, .. } if val == "mod" => {}
                 _ => return Err(diag("E_EXPECT_MOD", "Se esperaba '(mod ...)' como primera declaracion".to_string(), items[0].span())),
             }
             if items.len() < 2 {
-                return Err(diag("E_EXPECT_MOD_NAME", "Falta nombre de modulo en (mod ...)".to_string(), &span.clone()));
+                return Err(diag("E_EXPECT_MOD_NAME", "Falta nombre de modulo en (mod ...)".to_string(), span.clone()));
             }
             let name = match &items[1] {
                 SExpr::Atom { kind: crate::ast::AtomKind::Sym, val, .. } => val.clone(),
@@ -280,14 +280,14 @@ fn parse_struct(items: &[SExpr], is_soa: bool, packed: bool, span: Span) -> Resu
         match &items[i] {
             SExpr::List { items: fitems, span: fspan } => {
                 if fitems.is_empty() {
-                    return Err(diag("E_EMPTY_FIELD", "Campo vacio en struct".to_string(), &fspan.clone()));
+                    return Err(diag("E_EMPTY_FIELD", "Campo vacio en struct".to_string(), fspan.clone()));
                 }
                 let fname = match &fitems[0] {
                     SExpr::Atom { kind: crate::ast::AtomKind::Sym, val, .. } => val.clone(),
                     _ => return Err(diag("E_EXPECT_FIELD_NAME", "Nombre de campo debe ser simbolo".to_string(), fitems[0].span())),
                 };
                 if fitems.len() < 2 {
-                    return Err(diag("E_EXPECT_FIELD_TYPE", format!("Falta tipo del campo '{}'", fname), &fspan.clone()));
+                    return Err(diag("E_EXPECT_FIELD_TYPE", format!("Falta tipo del campo '{}'", fname), fspan.clone()));
                 }
                 let ty = parse_nx_type(&fitems[1])?;
                 fields.push(FieldIr { name: fname, ty, span: fspan.clone() });
@@ -319,14 +319,14 @@ fn parse_union(items: &[SExpr], span: Span) -> Result<UnionIr, Diagnostic> {
         match item {
             SExpr::List { items: vitems, span: vspan } => {
                 if vitems.is_empty() {
-                    return Err(diag("E_EMPTY_VARIANT", "Variante vacia en union".to_string(), &vspan.clone()));
+                    return Err(diag("E_EMPTY_VARIANT", "Variante vacia en union".to_string(), vspan.clone()));
                 }
                 let vname = match &vitems[0] {
                     SExpr::Atom { kind: crate::ast::AtomKind::Sym, val, .. } => val.clone(),
                     _ => return Err(diag("E_EXPECT_VARIANT_NAME", "Nombre de variante debe ser simbolo".to_string(), vitems[0].span())),
                 };
                 if vitems.len() < 2 {
-                    return Err(diag("E_EXPECT_VARIANT_TYPE", format!("Falta tipo de la variante '{}'", vname), &vspan.clone()));
+                    return Err(diag("E_EXPECT_VARIANT_TYPE", format!("Falta tipo de la variante '{}'", vname), vspan.clone()));
                 }
                 let ty = parse_nx_type(&vitems[1])?;
                 variants.push(VariantIr { name: vname, ty, span: vspan.clone() });
@@ -367,7 +367,7 @@ fn parse_fn(items: &[SExpr], exported: bool, span: Span) -> Result<FnIr, Diagnos
                     match p {
                         SExpr::List { items: pitems, span: pspan } => {
                             if pitems.len() < 3 {
-                                return Err(diag("E_EXPECT_FN_PARAM", "Parametro debe ser (nombre modo tipo)".to_string(), &pspan.clone()));
+                                return Err(diag("E_EXPECT_FN_PARAM", "Parametro debe ser (nombre modo tipo)".to_string(), pspan.clone()));
                             }
                             let pname = match &pitems[0] {
                                 SExpr::Atom { kind: crate::ast::AtomKind::Sym, val, .. } => val.clone(),
@@ -395,7 +395,7 @@ fn parse_fn(items: &[SExpr], exported: bool, span: Span) -> Result<FnIr, Diagnos
     let ret_type = parse_nx_type(&items[i])?;
     i += 1;
     // Cuerpo: resto son S-expresiones
-    let body: Vec<SExpr> = items[i..].iter().cloned().collect();
+    let body: Vec<SExpr> = items[i..].to_vec();
 
     Ok(FnIr { name, exported, effect, params, ret_type, body, intents: Vec::new(), invariants: Vec::new(), span })
 }
@@ -424,17 +424,17 @@ fn parse_nx_type(sexpr: &SExpr) -> Result<NxType, Diagnostic> {
         }
         SExpr::List { items, span } => {
             if items.is_empty() {
-                return Err(diag("E_EMPTY_TYPE", "Tipo vacio".to_string(), &span.clone()));
+                return Err(diag("E_EMPTY_TYPE", "Tipo vacio".to_string(), span.clone()));
             }
             match &items[0] {
                 SExpr::Atom { kind: crate::ast::AtomKind::Sym, val, .. } if val == "buf" => {
                     if items.len() < 2 {
-                        return Err(diag("E_EXPECT_BUF_INNER", "Falta tipo interno en (buf ...)".to_string(), &span.clone()));
+                        return Err(diag("E_EXPECT_BUF_INNER", "Falta tipo interno en (buf ...)".to_string(), span.clone()));
                     }
                     let inner = parse_nx_type(&items[1])?;
                     Ok(NxType::Buf(Box::new(inner)))
                 }
-                _ => Err(diag("E_EXPECT_TYPE", "Se esperaba un tipo".to_string(), &span.clone())),
+                _ => Err(diag("E_EXPECT_TYPE", "Se esperaba un tipo".to_string(), span.clone())),
             }
         }
         other => Err(diag("E_EXPECT_TYPE", format!("Tipo invalido: {:?}", other), other.span())),
@@ -474,7 +474,7 @@ mod tests {
     fn parse_struct_soa() {
         let src = "(mod m @nostd (struct-soa Lote (a i64) (b i64)))";
         let m = parse_module(src, "m").unwrap();
-        assert_eq!(m.structs[0].is_soa, true);
+        assert!(m.structs[0].is_soa);
     }
 
     #[test]

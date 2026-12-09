@@ -116,7 +116,7 @@ mod tests {
     /// Usa `.cache/tmp/...` del repo, nunca `C:`.
     #[test]
     fn clbin_cache_atomic_and_quota() {
-        let dir = std::path::PathBuf::from(env_temp_dir()).join("nex0_clbin_test");
+        let dir = env_temp_dir().join("nex0_clbin_test");
         let _ = std::fs::remove_dir_all(&dir);
 
         let mut cache = clbin_cache::ClbinCache::from_env_or_default(dir.clone(), 1024);

@@ -15,7 +15,7 @@ pub const GTX1650_VRAM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Alinea `value` al múltiplo superior de 128 B.
 pub fn align_up_128(value: u64) -> u64 {
-    (value + ALIGN_128 - 1) / ALIGN_128 * ALIGN_128
+    value.div_ceil(ALIGN_128) * ALIGN_128
 }
 
 /// Entrada de un buffer asignado.
