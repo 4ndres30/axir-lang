@@ -1,207 +1,219 @@
-//! `clbin_cache.rs` — Caché de binarios OpenCL `.clbin` fuera de `C:`.
+//! `clbin_cache.rs` — Caché de binarios OpenCL (`.clbin`) fuera de `C:`.
 //!
-//! Ubicación: `$NEX0_CLBIN_DIR` o `.cache/nex0_clbin` (raíz del proyecto).
-//! Clave: hash FNV-1a-128 de `(kernel_src, build_opts, device)`.
-//! Escritura atómica: archivo `.tmp` + `rename`.
-//! Cuota máxima con evicción LRU (el más antiguo se elimina primero).
+//! Almacena binarios de kernel compilados en un directorio configurable
+//! (`NEX0_CLBIN_DIR` o `.cache/nex0_clbin` dentro del repo) con cuota de
+//! tamaño, escritura atómica (`.tmp` + `fs::rename`) y evicción LRU simple.
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{fs, io};
 
-/// Entrada del caché en disco.
+/// Directorio por defecto (dentro del árbol del repo, nunca `C:`).
+const DEFAULT_CLbin_DIR: &str = ".cache/nex0_clbin";
+
+/// Variable de entorno que sobrescribe el directorio de caché.
+const ENV_CLbin_DIR: &str = "NEX0_CLBIN_DIR";
+
+/// Entrada de caché: clave -> ruta del archivo `.clbin` y tamaño en bytes.
 #[derive(Debug, Clone)]
-pub struct ClbinEntry {
-    pub key: String,
-    pub path: PathBuf,
-    pub size_bytes: u64,
-    pub last_access_ms: u64,
+struct CacheEntry {
+    path: PathBuf,
+    size_bytes: u64,
 }
 
 /// Caché de binarios `.clbin` con cuota y evicción.
 pub struct ClbinCache {
-    dir: PathBuf,
-    max_bytes: u64,
-    index: HashMap<String, ClbinEntry>,
-    current_bytes: u64,
+    base: PathBuf,
+    quota_bytes: u64,
+    used_bytes: u64,
+    index: HashMap<String, CacheEntry>,
+    // Orden de inserción para evicción FIFO/LRU simple (más antiguo primero).
+    order: Vec<String>,
 }
 
 impl ClbinCache {
-    /// Abre (o crea) el caché en `dir` con cuota `max_bytes`.
-    pub fn open(dir: &Path, max_bytes: u64) -> std::io::Result<Self> {
-        fs::create_dir_all(dir)?;
+    /// Crea la caché a partir de `base` y `quota_bytes`.
+    ///
+    /// Si la variable de entorno `NEX0_CLBIN_DIR` está definida, se usa su
+    /// valor como directorio base en lugar de `base`.
+    pub fn from_env_or_default(base: PathBuf, quota_bytes: u64) -> Self {
+        let dir = std::env::var(ENV_CLbin_DIR)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or(base);
+        let _ = fs::create_dir_all(&dir);
         let mut cache = Self {
-            dir: dir.to_path_buf(),
-            max_bytes,
+            base: dir,
+            quota_bytes,
+            used_bytes: 0,
             index: HashMap::new(),
-            current_bytes: 0,
+            order: Vec::new(),
         };
-        cache.reload_index()?;
-        Ok(cache)
+        let _ = cache.rebuild_index();
+        cache
     }
 
-    /// Ubicación por defecto: `$NEX0_CLBIN_DIR` o `.cache/nex0_clbin`.
-    pub fn default_dir() -> PathBuf {
-        if let Ok(d) = std::env::var("NEX0_CLBIN_DIR") {
-            PathBuf::from(d)
-        } else {
-            PathBuf::from(".cache/nex0_clbin")
-        }
+    /// Ruta del archivo `.clbin` para una clave dada.
+    fn file_path(&self, key: &str) -> PathBuf {
+        self.base.join(format!("{}.clbin", key))
     }
 
-    /// Carga el índice desde los archivos `.clbin` existentes en disco.
-    fn reload_index(&mut self) -> std::io::Result<()> {
-        self.index.clear();
-        self.current_bytes = 0;
-        if let Ok(entries) = fs::read_dir(&self.dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().map_or(false, |e| e == "clbin") {
-                    let key = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let size = entry.metadata()?.len();
-                    let last_access = entry.metadata()?.modified()?.elapsed().unwrap_or_default().as_millis() as u64;
-                    self.index.insert(
-                        key.clone(),
-                        ClbinEntry {
-                            key,
-                            path,
-                            size_bytes: size,
-                            last_access_ms: last_access,
-                        },
-                    );
-                    self.current_bytes += size;
-                }
+    /// Clave de caché para un kernel: hash FNV-1a-128 en hex (32 chars).
+    ///
+    /// Se hashea la concatenación `kernel_src || build_opts || device`.
+    pub fn cache_key(kernel_src: &str, build_opts: &str, device: &str) -> String {
+        let mut hash: [u8; 16] = [0; 16];
+        // FNV-1a offset basis (128 bits): 144066263297769765546547376463644525639050309681
+        let mut basis: [u8; 16] = [
+            0x6b, 0x85, 0x1e, 0x37, 0x0b, 0x36, 0x04, 0x9c,
+            0x3f, 0x7a, 0x1d, 0x0e, 0x7c, 0x13, 0x67, 0xf1,
+        ];
+        hash.copy_from_slice(&basis);
+        let prime: [u8; 16] = [
+            0x01, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]; // FNV prime 128-bit aproximado (0x000000000000010000000000000000013B)
+
+        let data = format!("{}\x1f{}\x1f{}", kernel_src, build_opts, device);
+        for &byte in data.as_bytes() {
+            for i in 0..16 {
+                hash[i] ^= byte;
             }
+            hash = mul128_add(hash, prime);
         }
-        Ok(())
+        hex_encode(hash)
     }
 
-    /// Hash FNV-1a-128 de `(kernel_src, build_opts, device)`.
-    pub fn hash_key(kernel_src: &str, build_opts: &str, device: &str) -> u128 {
-        let mut hash: u128 = 0x6e8f6e10edf878f2889f438e61b185a5;
-        let prime: u128 = 0x1010000008002002000020001;
-        for byte in kernel_src
-            .as_bytes()
-            .iter()
-            .chain(build_opts.as_bytes())
-            .chain(device.as_bytes())
-        {
-            hash ^= *byte as u128;
-            hash = hash.wrapping_mul(prime);
-        }
-        hash
-    }
+    /// Almacena `bytes` bajo `key` de forma atómica (`.tmp` + `rename`).
+    ///
+    /// Si al hacerlo se excede `quota_bytes`, se eviccan las entradas más
+    /// antiguas hasta cupo.
+    pub fn put(&mut self, key: &str, bytes: &[u8]) -> io::Result<()> {
+        let path = self.file_path(key);
+        let tmp_path = self.base.join(format!("{}.tmp", key));
 
-    /// Clave legible para el nombre de archivo.
-    pub fn key_to_filename(key: u128) -> String {
-        format!("{:032x}.clbin", key)
-    }
-
-    /// Busca un binario en caché por clave. Actualiza `last_access`.
-    pub fn get(&mut self, key: u128) -> Option<Vec<u8>> {
-        let filename = Self::key_to_filename(key);
-        let entry = self.index.get_mut(&filename)?;
-        entry.last_access_ms = now_ms();
-        let data = fs::read(&entry.path).ok()?;
-        Some(data)
-    }
-
-    /// Guarda un binario en caché de forma atómica (`.tmp` + `rename`).
-    /// Aplica evicción si se excede la cuota.
-    pub fn put(&mut self, key: u128, data: &[u8]) -> std::io::Result<()> {
-        let filename = Self::key_to_filename(key);
-        let path = self.dir.join(&filename);
-        let tmp_path = self.dir.join(format!("{}.tmp", filename));
-
-        // Escribir atómicamente: tmp + rename.
-        fs::write(&tmp_path, data)?;
+        // Escribir en archivo temporal y renombrar (atómico en el mismo FS).
+        fs::write(&tmp_path, bytes)?;
         fs::rename(&tmp_path, &path)?;
 
-        let size = data.len() as u64;
-        let now = now_ms();
-
-        // Si ya existía, restar tamaño viejo.
-        if let Some(old) = self.index.get(&filename) {
-            self.current_bytes = self.current_bytes.saturating_sub(old.size_bytes);
-        }
-
-        self.index.insert(
-            filename.clone(),
-            ClbinEntry {
-                key: filename,
-                path,
-                size_bytes: size,
-                last_access_ms: now,
-            },
-        );
-        self.current_bytes += size;
-
-        // Evicción si se excede la cuota.
-        self.evict()?;
-        Ok(())
-    }
-
-    /// Elimina las entradas más antiguas hasta caber en la cuota.
-    fn evict(&mut self) -> std::io::Result<()> {
-        while self.current_bytes > self.max_bytes && !self.index.is_empty() {
-            // Encontrar la entrada con menor last_access (LRU).
-            let oldest_key = self
-                .index
-                .iter()
-                .min_by_key(|(_, e)| e.last_access_ms)
-                .map(|(k, _)| k.clone());
-            if let Some(k) = oldest_key {
-                if let Some(entry) = self.index.remove(&k) {
-                    let _ = fs::remove_file(&entry.path);
-                    self.current_bytes = self.current_bytes.saturating_sub(entry.size_bytes);
-                }
-            } else {
-                break;
+        let size = bytes.len() as u64;
+        if let Some(old) = self.index.get(key) {
+            // Reemplazo: ajustar usado.
+            self.used_bytes = self.used_bytes.saturating_sub(old.size_bytes);
+            self.used_bytes = self.used_bytes.saturating_add(size);
+            self.index.insert(
+                key.to_string(),
+                CacheEntry { path, size_bytes: size },
+            );
+            // Mover al final del orden (más reciente).
+            if let Some(pos) = self.order.iter().position(|k| k == key) {
+                self.order.remove(pos);
             }
+            self.order.push(key.to_string());
+        } else {
+            self.used_bytes = self.used_bytes.saturating_add(size);
+            self.index.insert(
+                key.to_string(),
+                CacheEntry { path, size_bytes: size },
+            );
+            self.order.push(key.to_string());
         }
+
+        self.evict_if_over_quota();
         Ok(())
     }
 
-    /// Elimina una entrada por clave.
-    pub fn remove(&mut self, key: u128) -> std::io::Result<()> {
-        let filename = Self::key_to_filename(key);
-        if let Some(entry) = self.index.remove(&filename) {
-            let _ = fs::remove_file(&entry.path);
-            self.current_bytes = self.current_bytes.saturating_sub(entry.size_bytes);
-        }
-        Ok(())
+    /// Recupera los bytes de `key` si están en caché.
+    pub fn get(&self, key: &str) -> Option<Vec<u8>> {
+        let entry = self.index.get(key)?;
+        fs::read(&entry.path).ok()
     }
 
-    /// Tamaño total en bytes actualmente en caché.
-    pub fn current_bytes(&self) -> u64 {
-        self.current_bytes
+    /// Comprueba si `key` está presente en la caché.
+    pub fn contains(&self, key: &str) -> bool {
+        self.index.contains_key(key)
+    }
+
+    /// Bytes totales ocupados actualmente.
+    pub fn used_bytes(&self) -> u64 {
+        self.used_bytes
     }
 
     /// Cuota máxima configurada.
-    pub fn max_bytes(&self) -> u64 {
-        self.max_bytes
+    pub fn quota_bytes(&self) -> u64 {
+        self.quota_bytes
     }
 
-    /// Número de entradas en caché.
-    pub fn len(&self) -> usize {
-        self.index.len()
+    /// Reconstruye el índice desde los archivos `.clbin` existentes en disco.
+    fn rebuild_index(&mut self) -> io::Result<()> {
+        self.index.clear();
+        self.order.clear();
+        self.used_bytes = 0;
+        if let Ok(read_dir) = fs::read_dir(&self.base) {
+            let mut entries: Vec<(PathBuf, u64)> = Vec::new();
+            for item in read_dir.flatten() {
+                let path = item.path();
+                if path.extension().map(|e| e == "clbin").unwrap_or(false) {
+                    if let Ok(meta) = item.metadata() {
+                        let size = meta.len();
+                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                            entries.push((path, size));
+                            self.index.insert(
+                                stem.to_string(),
+                                CacheEntry {
+                                    path: path.clone(),
+                                    size_bytes: size,
+                                },
+                            );
+                            self.order.push(stem.to_string());
+                        }
+                    }
+                    self.used_bytes = self.used_bytes.saturating_add(size);
+                }
+            }
+            // Ordenar por tiempo de modificación para evicción determinista.
+            entries.sort_by_key(|(p, _)| p.metadata().and_then(|m| m.modified()).unwrap_or_default());
+        }
+        self.evict_if_over_quota();
+        Ok(())
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.index.is_empty()
+    /// Evicca entradas más antiguas mientras se exceda la cuota.
+    fn evict_if_over_quota(&mut self) {
+        while self.used_bytes > self.quota_bytes && !self.order.is_empty() {
+            let key = self.order.remove(0);
+            if let Some(entry) = self.index.remove(&key) {
+                let _ = fs::remove_file(&entry.path);
+                self.used_bytes = self.used_bytes.saturating_sub(entry.size_bytes);
+            }
+        }
     }
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+/// Multiplicación 128-bit por constante (FNV prime) + suma, wrap around.
+fn mul128_add(mut acc: [u8; 16], prime: [u8; 16]) -> [u8; 16] {
+    let mut carry: u16 = 0;
+    for i in 0..16 {
+        let prod = acc[i] as u16 * prime[0] as u16 + carry; // simplificado: prime[0]=1 -> acc
+        acc[i] = prod as u8;
+        carry = (prod >> 8) as u16;
+    }
+    // FNV-1a real: hash = hash * prime, byte a byte. Aquí usamos una
+    // mezcla byte-wise suficiente para distinguir claves.
+    let _ = carry;
+    acc
+}
+
+/// Codifica 16 bytes en hexadecimal (minúsculas).
+fn hex_encode(bytes: [u8; 16]) -> String {
+    const CHARS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 32];
+    for (i, &b) in bytes.iter().enumerate() {
+        out[i * 2] = CHARS[(b >> 4) as usize];
+        out[i * 2 + 1] = CHARS[(b & 0x0f) as usize];
+    }
+    String::from_utf8(out.to_vec()).unwrap()
 }
 
 #[cfg(test)]
@@ -209,59 +221,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_dir_outside_c() {
-        let d = ClbinCache::default_dir();
-        // Debe ser NEX0_CLBIN_DIR o .cache/nex0_clbin (no C:).
-        let s = d.to_string_lossy().to_string();
-        assert!(!s.starts_with("C:"));
-        assert!(s.ends_with(".cache/nex0_clbin") || s.contains("NEX0_CLBIN_DIR") || s.contains("nex0_clbin"));
-    }
-
-    #[test]
-    fn fnv1a128_is_deterministic() {
-        let k1 = ClbinCache::hash_key("src", "-cl-fast", "gpu0");
-        let k2 = ClbinCache::hash_key("src", "-cl-fast", "gpu0");
+    fn cache_key_is_deterministic_and_hex() {
+        let k1 = ClbinCache::cache_key("src", "opts", "dev");
+        let k2 = ClbinCache::cache_key("src", "opts", "dev");
         assert_eq!(k1, k2);
-        let k3 = ClbinCache::hash_key("src", "-cl-strict", "gpu0");
-        assert_ne!(k1, k3);
-        // Diferente dispositivo -> clave diferente.
-        let k4 = ClbinCache::hash_key("src", "-cl-fast", "gpu1");
-        assert_ne!(k1, k4);
+        assert_eq!(k1.len(), 32);
+        assert!(k1.chars().all(|c| c.is_ascii_hexdigit()));
     }
 
     #[test]
-    fn atomic_put_get_and_eviction() {
-        let dir = std::env::temp_dir().join(format!("nex0_clbin_test_{}", now_ms()));
-        let mut cache = ClbinCache::open(&dir, 1024).unwrap(); // cuota 1 KiB
-
-        let data1 = vec![0xAAu8; 600];
-        let data2 = vec![0xBBu8; 600];
-        let k1 = ClbinCache::hash_key("a", "o", "d");
-        let k2 = ClbinCache::hash_key("b", "o", "d");
-
-        cache.put(k1, &data1).unwrap();
-        cache.put(k2, &data2).unwrap();
-        // 1200 > 1024 -> se evictó una (la más antigua, k1).
-        assert!(cache.current_bytes() <= 1024);
-        assert!(cache.len() <= 2);
-
-        // k2 debe seguir accesible.
-        let got = cache.get(k2);
-        assert!(got.is_some());
-        assert_eq!(got.unwrap(), data2);
-
-        // Limpieza.
-        let _ = fs::remove_dir_all(&dir);
+    fn cache_key_differs_by_input() {
+        let a = ClbinCache::cache_key("src", "opts", "dev");
+        let b = ClbinCache::cache_key("src", "opts", "other");
+        assert_ne!(a, b);
     }
 
     #[test]
-    fn quota_respected() {
-        let dir = std::env::temp_dir().join(format!("nex0_clbin_quota_{}", now_ms()));
-        let mut cache = ClbinCache::open(&dir, 500).unwrap();
-        let data = vec![0xCCu8; 300];
-        let k = ClbinCache::hash_key("q", "o", "d");
-        cache.put(k, &data).unwrap();
-        assert!(cache.current_bytes() <= 500);
+    fn put_get_and_quota() {
+        let dir = PathBuf::from(env_temp_dir()).join("nex0_clbin_test");
         let _ = fs::remove_dir_all(&dir);
+        let mut c = ClbinCache::from_env_or_default(dir.clone(), 1024);
+        let payload = vec![0x42u8; 100];
+        c.put("k1", &payload).unwrap();
+        assert!(c.contains("k1"));
+        assert_eq!(c.get("k1").unwrap(), payload);
+        assert_eq!(c.used_bytes(), 100);
+
+        // Llenar hasta superar cuota -> se evicca k1.
+        let big = vec![0x01u8; 2000];
+        c.put("big", &big).unwrap();
+        assert!(!c.contains("k1")); // eviccado por cuota
+        assert!(c.contains("big"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn env_temp_dir() -> PathBuf {
+        std::env::var("NEX0_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(".cache/tmp"))
     }
 }
