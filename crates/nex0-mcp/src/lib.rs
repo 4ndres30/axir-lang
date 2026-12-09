@@ -8,3 +8,6 @@
 
 /// Parseo y serializacion JSON.
 pub mod json;
+
+/// Servidor MCP STDIO JSON-RPC 2.0 con 5 herramientas nativas de IA.
+pub mod server;
