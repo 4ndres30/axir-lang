@@ -134,11 +134,18 @@ mod tests {
         assert_eq!(cache.get(&key).unwrap(), payload2);
         assert_eq!(cache.used_bytes(), 50);
 
-        // Superar cuota fuerza evicción.
-        let big = vec![0x01u8; 2000];
-        cache.put("big", &big).unwrap();
-        assert!(!cache.contains(&key)); // eviccado
+        // Una segunda entrada individual que cabe pero que, en conjunto,
+        // supera la cuota: obliga a eviccion de la más antigua.
+        let big = vec![0x01u8; 500];
+        cache.put("big", &big).unwrap(); // used = 550 <= 1024
+        assert!(cache.contains(&key));
         assert!(cache.contains("big"));
+
+        let extra = vec![0x02u8; 500];
+        cache.put("extra", &extra).unwrap(); // used = 1050 > 1024 -> evicca key (50) -> 1000
+        assert!(!cache.contains(&key));      // eviccado por cuota
+        assert!(cache.contains("big"));
+        assert!(cache.contains("extra"));
         assert!(cache.used_bytes() <= cache.quota_bytes());
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -5,7 +5,7 @@
 //! tamaño, escritura atómica (`.tmp` + `fs::rename`) y evicción LRU simple.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::{fs, io};
 
 /// Directorio por defecto (dentro del árbol del repo, nunca `C:`).
@@ -155,25 +155,29 @@ impl ClbinCache {
             for item in read_dir.flatten() {
                 let path = item.path();
                 if path.extension().map(|e| e == "clbin").unwrap_or(false) {
-                    if let Ok(meta) = item.metadata() {
-                        let size = meta.len();
-                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                            entries.push((path, size));
-                            self.index.insert(
-                                stem.to_string(),
-                                CacheEntry {
-                                    path: path.clone(),
-                                    size_bytes: size,
-                                },
-                            );
-                            self.order.push(stem.to_string());
-                        }
+                    let size = item.metadata().map(|m| m.len()).unwrap_or(0);
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        entries.push((path.clone(), size));
+                        self.index.insert(
+                            stem.to_string(),
+                            CacheEntry {
+                                path: path.clone(),
+                                size_bytes: size,
+                            },
+                        );
+                        self.order.push(stem.to_string());
                     }
                     self.used_bytes = self.used_bytes.saturating_add(size);
                 }
             }
             // Ordenar por tiempo de modificación para evicción determinista.
-            entries.sort_by_key(|(p, _)| p.metadata().and_then(|m| m.modified()).unwrap_or_default());
+            let epoch = std::time::SystemTime::UNIX_EPOCH;
+            entries.sort_by_key(|(p, _)| {
+                p.metadata()
+                    .and_then(|m| m.modified())
+                    .map(|t| t.duration_since(epoch).unwrap_or_default())
+                    .unwrap_or_default()
+            });
         }
         self.evict_if_over_quota();
         Ok(())
@@ -247,11 +251,19 @@ mod tests {
         assert_eq!(c.get("k1").unwrap(), payload);
         assert_eq!(c.used_bytes(), 100);
 
-        // Llenar hasta superar cuota -> se evicca k1.
-        let big = vec![0x01u8; 2000];
-        c.put("big", &big).unwrap();
-        assert!(!c.contains("k1")); // eviccado por cuota
-        assert!(c.contains("big"));
+        // Una segunda entrada que cabe individualmente pero que, en conjunto,
+        // supera la cuota: se evicca la más antigua (k1).
+        let big = vec![0x01u8; 500];
+        c.put("k2", &big).unwrap(); // used = 600 <= 1024
+        assert!(c.contains("k1"));
+        assert!(c.contains("k2"));
+
+        let extra = vec![0x02u8; 500];
+        c.put("k3", &extra).unwrap(); // used = 1100 > 1024 -> evicca k1 (100) -> 1000
+        assert!(!c.contains("k1"));   // eviccado por cuota
+        assert!(c.contains("k2"));
+        assert!(c.contains("k3"));
+        assert!(c.used_bytes() <= c.quota_bytes());
         let _ = fs::remove_dir_all(&dir);
     }
 
