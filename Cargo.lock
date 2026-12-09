@@ -12,3 +12,7 @@ dependencies = [
 [[package]]
 name = "nex0-core"
 version = "0.1.0"
+
+[[package]]
+name = "nex0-opencl"
+version = "1.3.0"

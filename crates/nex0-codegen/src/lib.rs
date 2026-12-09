@@ -9,3 +9,6 @@ pub mod opencl;
 
 /// Emisión de descriptor ABI JSON compacto de un `ModuleIr`.
 pub mod abi;
+
+/// Emisión de código C23 (modo `@nostd`/freestanding y modo host con OpenMP).
+pub mod c23;
