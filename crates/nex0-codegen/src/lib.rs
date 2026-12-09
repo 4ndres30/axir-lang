@@ -12,3 +12,6 @@ pub mod abi;
 
 /// Emisión de código C23 (modo `@nostd`/freestanding y modo host con OpenMP).
 pub mod c23;
+
+/// Emisión de bindings FFI: Rust, TypeScript/koffi y WASM AudioWorklet.
+pub mod bridges;
