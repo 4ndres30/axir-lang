@@ -27,6 +27,15 @@ pub enum SExpr {
     List { items: Vec<SExpr>, span: Span },
 }
 
+impl SExpr {
+    /// Devuelve el span de origen de esta expresión S (átomo o lista).
+    pub fn span(&self) -> &Span {
+        match self {
+            SExpr::Atom { span, .. } | SExpr::List { span, .. } => span,
+        }
+    }
+}
+
 /// Tipo NEX-0.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NxType {

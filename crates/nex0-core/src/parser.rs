@@ -40,10 +40,14 @@ impl Tokens {
 }
 
 /// Convierte un diagnostico auxiliar.
-fn diag(code: &str, message: String, span: Span) -> Diagnostic {
+/// `message` acepta cualquier cosa convertible a `String`; `span` acepta
+/// `Span` o `&Span` gracias a `Borrow<Span>`. Esto evita los errores E0308
+/// de tipos no coincidentes en las llamadas a `diag`.
+fn diag(code: &str, message: impl Into<String>, span: impl std::borrow::Borrow<Span>) -> Diagnostic {
+    let span = span.borrow();
     Diagnostic {
         error_code: code.to_string(),
-        message,
+        message: message.into(),
         line: span.line,
         col: span.col,
         fix_hint: "Revise la sintaxis NEX-0 en esa posicion".to_string(),
@@ -69,7 +73,7 @@ pub fn parse_sexprs(src: &str) -> Result<(Vec<SExpr>, String), Diagnostic> {
 
 /// Parsea un S-expresion: `Atom` o `List`.
 fn parse_sexpr(toks: &mut Tokens) -> Result<SExpr, Diagnostic> {
-    let tok = toks.next().ok_or_else(|| diag("E_UNEXPECTED_EOF", "EOF inesperado".to_string(), Span { line: 1, col: 1, start: 0, end: 0 }))?;
+    let tok = toks.next().ok_or_else(|| diag("E_UNEXPECTED_EOF", "EOF inesperado".to_string(), &Span { line: 1, col: 1, start: 0, end: 0 }))?;
     match tok.kind {
         TokenKind::LParen => {
             let start = tok.span.start;
@@ -77,7 +81,7 @@ fn parse_sexpr(toks: &mut Tokens) -> Result<SExpr, Diagnostic> {
             loop {
                 match toks.peek() {
                     None => {
-                        return Err(diag("E_UNTERMINATED_LIST", "Lista no cerrada con ')'".to_string(), tok.span));
+                        return Err(diag("E_UNTERMINATED_LIST", "Lista no cerrada con ')'".to_string(), &tok.span));
                     }
                     Some(t) if matches!(t.kind, TokenKind::RParen) => {
                         let end_span = toks.next().unwrap().span;
@@ -90,7 +94,7 @@ fn parse_sexpr(toks: &mut Tokens) -> Result<SExpr, Diagnostic> {
                 }
             }
         }
-        TokenKind::RParen => Err(diag("E_UNEXPECTED_RPAREN", "Parentesis de cierre inesperado ')'".to_string(), tok.span)),
+        TokenKind::RParen => Err(diag("E_UNEXPECTED_RPAREN", "Parentesis de cierre inesperado ')'".to_string(), &tok.span)),
         TokenKind::Int(v) => Ok(SExpr::Atom { kind: crate::ast::AtomKind::Int, val: v.to_string(), span: span_of(&tok) }),
         TokenKind::Float(v) => Ok(SExpr::Atom { kind: crate::ast::AtomKind::Float, val: v.to_string(), span: span_of(&tok) }),
         TokenKind::Bool(b) => Ok(SExpr::Atom { kind: crate::ast::AtomKind::Bool, val: b.to_string(), span: span_of(&tok) }),
@@ -147,37 +151,24 @@ fn sexpr_to_string(sexpr: &SExpr) -> Result<String, Diagnostic> {
     }
 }
 
-/// Devuelve el span de un SExpr.
-trait SExprSpan {
-    fn span(&self) -> Span;
-}
-impl SExprSpan for SExpr {
-    fn span(&self) -> Span {
-        match self {
-            SExpr::Atom { span, .. } => span.clone(),
-            SExpr::List { span, .. } => span.clone(),
-        }
-    }
-}
-
 /// Parsea un modulo completo: (mod name @nostd ...)
 pub fn parse_module(src: &str, default_name: &str) -> Result<ModuleIr, Diagnostic> {
     let (exprs, source) = parse_sexprs(src)?;
     if exprs.is_empty() {
-        return Err(diag("E_EMPTY_SOURCE", "Source vacio, se esperaba un (mod ...)".to_string(), Span { line: 1, col: 1, start: 0, end: 0 }));
+        return Err(diag("E_EMPTY_SOURCE", "Source vacio, se esperaba un (mod ...)".to_string(), &Span { line: 1, col: 1, start: 0, end: 0 }));
     }
     let first = &exprs[0];
     let (_mod_span, name, nostd, body) = match first {
         SExpr::List { items, span } => {
             if items.is_empty() {
-                return Err(diag("E_EMPTY_MOD", "Lista (mod) vacia".to_string(), span.clone()));
+                return Err(diag("E_EMPTY_MOD", "Lista (mod) vacia".to_string(), &span.clone()));
             }
             match &items[0] {
                 SExpr::Atom { kind: crate::ast::AtomKind::Sym, val, .. } if val == "mod" => {}
                 _ => return Err(diag("E_EXPECT_MOD", "Se esperaba '(mod ...)' como primera declaracion".to_string(), items[0].span())),
             }
             if items.len() < 2 {
-                return Err(diag("E_EXPECT_MOD_NAME", "Falta nombre de modulo en (mod ...)".to_string(), span.clone()));
+                return Err(diag("E_EXPECT_MOD_NAME", "Falta nombre de modulo en (mod ...)".to_string(), &span.clone()));
             }
             let name = match &items[1] {
                 SExpr::Atom { kind: crate::ast::AtomKind::Sym, val, .. } => val.clone(),
@@ -219,19 +210,19 @@ pub fn parse_module(src: &str, default_name: &str) -> Result<ModuleIr, Diagnosti
                         match kw {
                             "use" => {
                                 if items.len() < 2 {
-                                    return Err(diag("E_EXPECT_USE_TARGET", "Falta objetivo en (use ...)".to_string(), span_clone));
+                                    return Err(diag("E_EXPECT_USE_TARGET", "Falta objetivo en (use ...)".to_string(), &span_clone));
                                 }
                                 uses.push(atom_string(&items[1])?);
                             }
                             "intent" => {
                                 if items.len() < 2 {
-                                    return Err(diag("E_EXPECT_INTENT", "Falta valor en (intent ...)".to_string(), span_clone));
+                                    return Err(diag("E_EXPECT_INTENT", "Falta valor en (intent ...)".to_string(), &span_clone));
                                 }
                                 intents.push(atom_string(&items[1])?);
                             }
                             "invariant" => {
                                 if items.len() < 2 {
-                                    return Err(diag("E_EXPECT_INVARIANT", "Falta valor en (invariant ...)".to_string(), span_clone));
+                                    return Err(diag("E_EXPECT_INVARIANT", "Falta valor en (invariant ...)".to_string(), &span_clone));
                                 }
                                 invariants.push(sexpr_to_string(&items[1])?);
                             }
@@ -247,7 +238,7 @@ pub fn parse_module(src: &str, default_name: &str) -> Result<ModuleIr, Diagnosti
                                 let f = parse_fn(items, kw == "export-fn", span_clone)?;
                                 fns.push(f);
                             }
-                            _ => return Err(diag("E_UNKNOWN_DECL", format!("Declaracion de modulo desconocida '{}'", kw), span_clone)),
+                            _ => return Err(diag("E_UNKNOWN_DECL", format!("Declaracion de modulo desconocida '{}'", kw), &span_clone)),
                         }
                     }
                     _ => return Err(diag("E_EXPECT_DECL_KEYWORD", "Se esperaba una palabra clave de declaracion".to_string(), items[0].span())),
@@ -277,7 +268,7 @@ pub fn parse_module(src: &str, default_name: &str) -> Result<ModuleIr, Diagnosti
 /// Parsea (struct name [@soa] [@packed] (field ...) ...) o (struct-soa name ...)
 fn parse_struct(items: &[SExpr], is_soa: bool, packed: bool, span: Span) -> Result<StructIr, Diagnostic> {
     if items.len() < 2 {
-        return Err(diag("E_EXPECT_STRUCT_NAME", "Falta nombre en (struct ...)".to_string(), span));
+        return Err(diag("E_EXPECT_STRUCT_NAME", "Falta nombre en (struct ...)".to_string(), &span));
     }
     let name = match &items[1] {
         SExpr::Atom { kind: crate::ast::AtomKind::Sym, val, .. } => val.clone(),
@@ -289,14 +280,14 @@ fn parse_struct(items: &[SExpr], is_soa: bool, packed: bool, span: Span) -> Resu
         match &items[i] {
             SExpr::List { items: fitems, span: fspan } => {
                 if fitems.is_empty() {
-                    return Err(diag("E_EMPTY_FIELD", "Campo vacio en struct".to_string(), fspan.clone()));
+                    return Err(diag("E_EMPTY_FIELD", "Campo vacio en struct".to_string(), &fspan.clone()));
                 }
                 let fname = match &fitems[0] {
                     SExpr::Atom { kind: crate::ast::AtomKind::Sym, val, .. } => val.clone(),
                     _ => return Err(diag("E_EXPECT_FIELD_NAME", "Nombre de campo debe ser simbolo".to_string(), fitems[0].span())),
                 };
                 if fitems.len() < 2 {
-                    return Err(diag("E_EXPECT_FIELD_TYPE", format!("Falta tipo del campo '{}'", fname), fspan.clone()));
+                    return Err(diag("E_EXPECT_FIELD_TYPE", format!("Falta tipo del campo '{}'", fname), &fspan.clone()));
                 }
                 let ty = parse_nx_type(&fitems[1])?;
                 fields.push(FieldIr { name: fname, ty, span: fspan.clone() });
@@ -317,7 +308,7 @@ fn parse_struct(items: &[SExpr], is_soa: bool, packed: bool, span: Span) -> Resu
 /// Parsea (union name (variant ty) ...)
 fn parse_union(items: &[SExpr], span: Span) -> Result<UnionIr, Diagnostic> {
     if items.len() < 2 {
-        return Err(diag("E_EXPECT_UNION_NAME", "Falta nombre en (union ...)".to_string(), span));
+        return Err(diag("E_EXPECT_UNION_NAME", "Falta nombre en (union ...)".to_string(), &span));
     }
     let name = match &items[1] {
         SExpr::Atom { kind: crate::ast::AtomKind::Sym, val, .. } => val.clone(),
@@ -328,14 +319,14 @@ fn parse_union(items: &[SExpr], span: Span) -> Result<UnionIr, Diagnostic> {
         match item {
             SExpr::List { items: vitems, span: vspan } => {
                 if vitems.is_empty() {
-                    return Err(diag("E_EMPTY_VARIANT", "Variante vacia en union".to_string(), vspan.clone()));
+                    return Err(diag("E_EMPTY_VARIANT", "Variante vacia en union".to_string(), &vspan.clone()));
                 }
                 let vname = match &vitems[0] {
                     SExpr::Atom { kind: crate::ast::AtomKind::Sym, val, .. } => val.clone(),
                     _ => return Err(diag("E_EXPECT_VARIANT_NAME", "Nombre de variante debe ser simbolo".to_string(), vitems[0].span())),
                 };
                 if vitems.len() < 2 {
-                    return Err(diag("E_EXPECT_VARIANT_TYPE", format!("Falta tipo de la variante '{}'", vname), vspan.clone()));
+                    return Err(diag("E_EXPECT_VARIANT_TYPE", format!("Falta tipo de la variante '{}'", vname), &vspan.clone()));
                 }
                 let ty = parse_nx_type(&vitems[1])?;
                 variants.push(VariantIr { name: vname, ty, span: vspan.clone() });
@@ -349,7 +340,7 @@ fn parse_union(items: &[SExpr], span: Span) -> Result<UnionIr, Diagnostic> {
 /// Parsea (fn|export-fn name @effect ((p mode ty)...) ret_type body...)
 fn parse_fn(items: &[SExpr], exported: bool, span: Span) -> Result<FnIr, Diagnostic> {
     if items.len() < 2 {
-        return Err(diag("E_EXPECT_FN_NAME", "Falta nombre en (fn ...)".to_string(), span));
+        return Err(diag("E_EXPECT_FN_NAME", "Falta nombre en (fn ...)".to_string(), &span));
     }
     let name = match &items[1] {
         SExpr::Atom { kind: crate::ast::AtomKind::Sym, val, .. } => val.clone(),
@@ -376,7 +367,7 @@ fn parse_fn(items: &[SExpr], exported: bool, span: Span) -> Result<FnIr, Diagnos
                     match p {
                         SExpr::List { items: pitems, span: pspan } => {
                             if pitems.len() < 3 {
-                                return Err(diag("E_EXPECT_FN_PARAM", "Parametro debe ser (nombre modo tipo)".to_string(), pspan.clone()));
+                                return Err(diag("E_EXPECT_FN_PARAM", "Parametro debe ser (nombre modo tipo)".to_string(), &pspan.clone()));
                             }
                             let pname = match &pitems[0] {
                                 SExpr::Atom { kind: crate::ast::AtomKind::Sym, val, .. } => val.clone(),
@@ -399,7 +390,7 @@ fn parse_fn(items: &[SExpr], exported: bool, span: Span) -> Result<FnIr, Diagnos
     }
     // Tipo de retorno
     if i >= items.len() {
-        return Err(diag("E_EXPECT_RET_TYPE", "Falta tipo de retorno en (fn ...)".to_string(), span));
+        return Err(diag("E_EXPECT_RET_TYPE", "Falta tipo de retorno en (fn ...)".to_string(), &span));
     }
     let ret_type = parse_nx_type(&items[i])?;
     i += 1;
@@ -433,17 +424,17 @@ fn parse_nx_type(sexpr: &SExpr) -> Result<NxType, Diagnostic> {
         }
         SExpr::List { items, span } => {
             if items.is_empty() {
-                return Err(diag("E_EMPTY_TYPE", "Tipo vacio".to_string(), span.clone()));
+                return Err(diag("E_EMPTY_TYPE", "Tipo vacio".to_string(), &span.clone()));
             }
             match &items[0] {
                 SExpr::Atom { kind: crate::ast::AtomKind::Sym, val, .. } if val == "buf" => {
                     if items.len() < 2 {
-                        return Err(diag("E_EXPECT_BUF_INNER", "Falta tipo interno en (buf ...)".to_string(), span.clone()));
+                        return Err(diag("E_EXPECT_BUF_INNER", "Falta tipo interno en (buf ...)".to_string(), &span.clone()));
                     }
                     let inner = parse_nx_type(&items[1])?;
                     Ok(NxType::Buf(Box::new(inner)))
                 }
-                _ => Err(diag("E_EXPECT_TYPE", "Se esperaba un tipo".to_string(), span.clone())),
+                _ => Err(diag("E_EXPECT_TYPE", "Se esperaba un tipo".to_string(), &span.clone())),
             }
         }
         other => Err(diag("E_EXPECT_TYPE", format!("Tipo invalido: {:?}", other), other.span())),
