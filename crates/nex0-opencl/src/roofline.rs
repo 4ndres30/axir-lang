@@ -122,11 +122,6 @@ pub fn decide_optimus(
     };
 
     let total_flops = wl.elements as f64 * wl.flops_per_elem;
-    let intensity = if bytes_vram > 0 {
-        total_flops / bytes_vram as f64
-    } else {
-        0.0
-    };
 
     // Pico CPU f32: cores * GHz * 1e9 * FMA(2) * AVX2(8 floats).
     let cpu_peak_flops = if hw.cpu_avx2_fma {
@@ -135,33 +130,49 @@ pub fn decide_optimus(
         hw.cpu_cores as f64 * hw.cpu_ghz * 1e9 * 2.0 * 4.0
     };
 
-    // dGPU compute-bound si intensidad supera el balance Roofline.
-    let dgpu_balance = hw.dgpu_peak_flops / hw.dgpu_bw_bytes_per_s;
-    let dgpu_compute_bound = intensity > dgpu_balance;
+    // Guardia de capacidad VRAM: cargas que exceden la VRAM dGPU nunca se
+    // envían a dGPU (evita OOM / thrashing por PCIe en GTX 1650 de 4 GiB).
+    let fits_vram = bytes_vram <= hw.dgpu_vram_bytes;
 
-    // Tiempo estimado dGPU = despertar + transferencia PCIe + cómputo.
-    let wake_s = hw.d3cold_wake_ms as f64 / 1000.0;
-    let transfer_s = bytes_vram as f64 / hw.pcie_bw_bytes_per_s;
+    // Modelo Roofline dGPU: tiempo = max(cómputo, ancho de banda VRAM) +
+    // transferencia PCIe (si no es residente) + despertar D3cold (si duerme).
     let compute_s = if hw.dgpu_peak_flops > 0.0 {
         total_flops / hw.dgpu_peak_flops
     } else {
         f64::INFINITY
     };
-    let dgpu_time_s = wake_s + transfer_s + compute_s;
+    let bw_s = if hw.dgpu_bw_bytes_per_s > 0.0 {
+        bytes_vram as f64 / hw.dgpu_bw_bytes_per_s
+    } else {
+        f64::INFINITY
+    };
+    let dgpu_compute_s = compute_s.max(bw_s);
+    let transfer_s = if wl.is_resident {
+        0.0
+    } else if hw.pcie_bw_bytes_per_s > 0.0 {
+        bytes_vram as f64 / hw.pcie_bw_bytes_per_s
+    } else {
+        f64::INFINITY
+    };
+    let wake_s = if wl.dgpu_sleeping {
+        hw.d3cold_wake_ms as f64 / 1000.0
+    } else {
+        0.0
+    };
+    let dgpu_time_s = dgpu_compute_s + transfer_s + wake_s;
     let cpu_time_s = if cpu_peak_flops > 0.0 {
         total_flops / cpu_peak_flops
     } else {
         f64::INFINITY
     };
 
-    let worth_dgpu = hw.dgpu_present
-        && dgpu_compute_bound
-        && dgpu_time_s < cpu_time_s
-        && bytes_vram <= hw.dgpu_vram_bytes;
-
-    let decision = if wl.is_resident && hw.dgpu_present && !wl.dgpu_sleeping {
+    let decision = if hw.dgpu_present
+        && fits_vram
+        && wl.is_resident
+        && !wl.dgpu_sleeping
+    {
         OptimusDecision::DgpuResident
-    } else if worth_dgpu {
+    } else if hw.dgpu_present && fits_vram && dgpu_time_s < cpu_time_s {
         OptimusDecision::DgpuWakeAndRun
     } else if hw.igpu_shared_available {
         OptimusDecision::IgpuShared
@@ -285,5 +296,51 @@ mod tests {
         };
         let (d, _) = decide_optimus(&h, &wl);
         assert_eq!(d, OptimusDecision::IgpuShared);
+    }
+
+    #[test]
+    fn exceeds_vram_rejects_dgpu_resident() {
+        let h = hw();
+        // 2_000_000_000 * 4 bytes = 8 GiB > 4 GiB VRAM dGPU.
+        let elements = 2_000_000_000;
+        let wl = WorkloadDesc {
+            elements,
+            dims: 1024,
+            precision: PrecisionProfile::Strict,
+            is_resident: true,
+            dgpu_sleeping: false,
+            flops_per_elem: 10.0,
+        };
+        let (d, t) = decide_optimus(&h, &wl);
+        assert!(t.bytes_vram > h.dgpu_vram_bytes, "debe exceder VRAM");
+        assert_eq!(d, OptimusDecision::IgpuShared);
+    }
+
+    #[test]
+    fn bandwidth_bound_vector_search_uses_dgpu_when_faster() {
+        // 30_000 * 768 = 23_040_000 scalares en f16 => bytes_vram == 46_080_000,
+        // saved_pct == 50. Índice residente (sin transferencia PCIe).
+        // dGPU queda ancho-de-banda-bound (3.6e-4 s) pero CPU es más lento
+        // (1.44e-3 s) al ejecutar más FLOPs en pico menor → dGPU se elige.
+        // Valida que se eliminó el veto `dgpu_compute_bound` que antes bloqueaba
+        // cargas ancho-de-banda-bound aunque dgpu_time_s < cpu_time_s.
+        let h = hw();
+        let elements: u64 = 30_000 * 768;
+        let wl = WorkloadDesc {
+            elements,
+            dims: 768,
+            precision: PrecisionProfile::Balanced,
+            is_resident: true,
+            dgpu_sleeping: false,
+            flops_per_elem: 10.0,
+        };
+        let (d, t) = decide_optimus(&h, &wl);
+        assert_eq!(t.bytes_vram, 46_080_000);
+        assert_eq!(t.saved_pct_vs_f32, 50);
+        assert!(
+            matches!(d, OptimusDecision::DgpuResident | OptimusDecision::DgpuWakeAndRun),
+            "vector-search f16 residente debe preferir dGPU si dgpu_time_s < cpu_time_s, got {:?}",
+            d,
+        );
     }
 }

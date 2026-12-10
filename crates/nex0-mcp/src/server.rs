@@ -23,7 +23,7 @@ use std::time::Instant;
 /// Constantes del servidor MCP.
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SERVER_NAME: &str = "nex0-mcp";
-const SERVER_VERSION: &str = "1.3.0";
+const SERVER_VERSION: &str = "1.3.1";
 
 /// Perfil de hardware objetivo (TUF F15 i5-10300H + GTX 1650).
 const HW: HardwareProfile = HardwareProfile {
@@ -75,8 +75,14 @@ impl McpServer {
                 let pairs = as_obj_pairs(params);
                 for (k, v) in pairs {
                     if k == "requestId" {
-                        if let Some(s) = v.as_str() {
-                            self.cancelled_ids.insert(s.to_string());
+                        match v {
+                            JsonValue::Str(s) => {
+                                self.cancelled_ids.insert(s.to_string());
+                            }
+                            JsonValue::Int(n) => {
+                                self.cancelled_ids.insert(n.to_string());
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -85,36 +91,51 @@ impl McpServer {
             "tools/list" => Some(json_rpc_ok(id, json_rpc_tools_list())),
             "tools/call" => {
                 let start = Instant::now();
-                let tool_result = self.handle_tools_call(params);
-                let elapsed_us = start.elapsed().as_micros() as i64;
-                let result = JsonValue::Obj(vec![
-                    (
-                        "content".to_string(),
-                        JsonValue::Arr(vec![JsonValue::Obj(vec![
-                            ("type".to_string(), JsonValue::Str("text".to_string())),
+                match self.handle_tools_call(params) {
+                    Err((code, msg)) => Some(json_rpc_error(id, code, &msg)),
+                    Ok((payload, is_error)) => {
+                        let elapsed_us = start.elapsed().as_micros() as i64;
+                        let result = JsonValue::Obj(vec![
                             (
-                                "text".to_string(),
-                                JsonValue::Str(to_compact_json(&tool_result)),
+                                "content".to_string(),
+                                JsonValue::Arr(vec![JsonValue::Obj(vec![
+                                    ("type".to_string(), JsonValue::Str("text".to_string())),
+                                    (
+                                        "text".to_string(),
+                                        JsonValue::Str(to_compact_json(&payload)),
+                                    ),
+                                ])]),
                             ),
-                        ])]),
-                    ),
-                    ("isError".to_string(), JsonValue::Bool(false)),
-                    ("elapsed_us".to_string(), JsonValue::Int(elapsed_us)),
-                ]);
-                Some(json_rpc_ok(id, result))
+                            ("isError".to_string(), JsonValue::Bool(is_error)),
+                            (
+                                "_meta".to_string(),
+                                JsonValue::Obj(vec![(
+                                    "elapsed_us".to_string(),
+                                    JsonValue::Int(elapsed_us),
+                                )]),
+                            ),
+                        ]);
+                        Some(json_rpc_ok(id, result))
+                    }
+                }
             }
             _ => Some(json_rpc_error(id, -32601, "Method not found")),
         }
     }
 
-    /// Ejecuta una herramienta `tools/call` y devuelve el objeto `result`.
-    fn handle_tools_call(&self, params: Option<&JsonValue>) -> JsonValue {
+    /// Ejecuta una herramienta `tools/call` y devuelve `(payload, is_error)`.
+    /// Devuelve `Err((code, msg))` para errores de validación de argumentos
+    /// (root JSON-RPC error, no envuelto en `result.content`).
+    fn handle_tools_call(
+        &self,
+        params: Option<&JsonValue>,
+    ) -> Result<(JsonValue, bool), (i64, String)> {
         let pairs = as_obj_pairs(params);
         let get = |key: &str| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v);
 
         let name = match get("name").and_then(|v| v.as_str()) {
             Some(n) => n.to_string(),
-            None => return json_error_obj(-32602, "Missing 'name'"),
+            None => return Err((-32602, "Missing 'name'".to_string())),
         };
 
         let arguments = match get("arguments") {
@@ -123,39 +144,86 @@ impl McpServer {
         };
         let aget = |key: &str| arguments.iter().find(|(k, _)| k == key).map(|(_, v)| v);
 
-        match name.as_str() {
-            "nex0_boot" => self.call_nex0_boot(),
+        let (payload, is_error) = match name.as_str() {
+            "nex0_boot" => {
+                let payload = self.call_nex0_boot();
+                (payload, false)
+            }
             "nex0_patch_verify_bench" => {
-                let path = aget("path").and_then(|v| v.as_str()).unwrap_or("");
-                let symbol = aget("symbol").and_then(|v| v.as_str()).unwrap_or("");
-                let replacement = aget("replacement").and_then(|v| v.as_str()).unwrap_or("");
-                self.call_nex0_patch_verify_bench(path, symbol, replacement)
+                let path = aget("path").and_then(|v| v.as_str()).ok_or_else(|| {
+                    (-32602, "Missing required argument 'path'".to_string())
+                })?;
+                let symbol = aget("symbol").and_then(|v| v.as_str()).ok_or_else(|| {
+                    (-32602, "Missing required argument 'symbol'".to_string())
+                })?;
+                let replacement = aget("replacement").and_then(|v| v.as_str()).ok_or_else(|| {
+                    (-32602, "Missing required argument 'replacement'".to_string())
+                })?;
+                let payload = self.call_nex0_patch_verify_bench(path, symbol, replacement);
+                let ok = payload.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                (payload, !ok)
             }
             "nex0_emit_c23" => {
-                let source = aget("source").and_then(|v| v.as_str()).unwrap_or("");
+                let source = aget("source").and_then(|v| v.as_str()).ok_or_else(|| {
+                    (-32602, "Missing required argument 'source'".to_string())
+                })?;
                 let module_name = aget("module_name").and_then(|v| v.as_str()).unwrap_or("mod");
                 let nostd = aget("nostd").and_then(|v| v.as_bool()).unwrap_or(false);
-                self.call_nex0_emit_c23(source, module_name, nostd)
+                let payload = self.call_nex0_emit_c23(source, module_name, nostd);
+                let ok = payload.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                (payload, !ok)
             }
             "nex0_emit_opencl_and_abi" => {
-                let source = aget("source").and_then(|v| v.as_str()).unwrap_or("");
+                let source = aget("source").and_then(|v| v.as_str()).ok_or_else(|| {
+                    (-32602, "Missing required argument 'source'".to_string())
+                })?;
                 let module_name = aget("module_name").and_then(|v| v.as_str()).unwrap_or("mod");
-                let profile = aget("profile").and_then(|v| v.as_str()).unwrap_or("Strict");
-                let elements = aget("elements").and_then(|v| v.as_i64()).unwrap_or(1024) as u64;
-                let dims = aget("dims").and_then(|v| v.as_i64()).unwrap_or(256) as usize;
+                let profile_str = aget("profile").and_then(|v| v.as_str()).unwrap_or("Strict");
+                let profile_lower = profile_str.to_ascii_lowercase();
+                match profile_lower.as_str() {
+                    "strict" | "f32" | "balanced" | "f16" | "fast" | "i8" => {}
+                    _ => {
+                        return Err((
+                            -32602,
+                            format!("Invalid profile: {}", profile_str),
+                        ))
+                    }
+                };
+                let elements: u64 = match aget("elements") {
+                    None => 1024,
+                    Some(v) => match v.as_i64() {
+                        Some(n) if n >= 0 => u64::try_from(n)
+                            .map_err(|_| (-32602, "elements overflow".to_string()))?,
+                        _ => return Err((-32602, "Invalid 'elements': expected non-negative integer".to_string())),
+                    },
+                };
+                let dims: usize = match aget("dims") {
+                    None => 256,
+                    Some(v) => match v.as_i64() {
+                        Some(n) if n >= 0 => usize::try_from(n)
+                            .map_err(|_| (-32602, "dims overflow".to_string()))?,
+                        _ => return Err((-32602, "Invalid 'dims': expected non-negative integer".to_string())),
+                    },
+                };
                 let is_resident = aget("is_resident").and_then(|v| v.as_bool()).unwrap_or(false);
                 let dgpu_sleeping = aget("dgpu_sleeping").and_then(|v| v.as_bool()).unwrap_or(false);
-                self.call_nex0_emit_opencl_and_abi(
-                    source, module_name, profile, elements, dims, is_resident, dgpu_sleeping,
-                )
+                let payload = self.call_nex0_emit_opencl_and_abi(
+                    source, module_name, profile_str, elements, dims, is_resident, dgpu_sleeping,
+                );
+                let ok = payload.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                (payload, !ok)
             }
             "nex0_refresh_ai_map" => {
                 let kernels_dir = aget("kernels_dir").and_then(|v| v.as_str()).unwrap_or("kernels");
                 let out_path = aget("out_path").and_then(|v| v.as_str()).unwrap_or(".nemo/MAP.sil");
-                self.call_nex0_refresh_ai_map(kernels_dir, out_path)
+                let payload = self.call_nex0_refresh_ai_map(kernels_dir, out_path);
+                let ok = payload.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                (payload, !ok)
             }
-            _ => json_error_obj(-32601, "Method not found"),
-        }
+            _ => return Err((-32602, format!("Unknown tool: {}", name))),
+        };
+
+        Ok((payload, is_error))
     }
 
     // ----- tools/call handlers -----
@@ -238,24 +306,33 @@ impl McpServer {
             Ok(m) => match verify_module(&m) {
                 Ok(()) => {
                     let dim = dims.max(16);
-                    let opencl = match profile {
-                        "Balanced" => emit_half4_soa_cosine(dim, 128, 4),
-                        "Fast" => emit_char4_i8_soa_cosine(dim, 128, 4),
-                        _ => emit_float4_soa_cosine(dim, 128, 4),
+                    let total_scalars = elements.saturating_mul(dim as u64);
+                    let (opencl, precision) = match profile.to_ascii_lowercase().as_str() {
+                        "balanced" | "f16" => (
+                            emit_half4_soa_cosine(dim, 128, 4),
+                            PrecisionProfile::Balanced,
+                        ),
+                        "fast" | "i8" => (
+                            emit_char4_i8_soa_cosine(dim, 128, 4),
+                            PrecisionProfile::Fast,
+                        ),
+                        "strict" | "f32" => (
+                            emit_float4_soa_cosine(dim, 128, 4),
+                            PrecisionProfile::Strict,
+                        ),
+                        _ => (
+                            emit_float4_soa_cosine(dim, 128, 4),
+                            PrecisionProfile::Strict,
+                        ),
                     };
                     let abi = emit_abi_json(&m);
-                    let precision = match profile {
-                        "Balanced" => PrecisionProfile::Balanced,
-                        "Fast" => PrecisionProfile::Fast,
-                        _ => PrecisionProfile::Strict,
-                    };
                     let wl = WorkloadDesc {
-                        elements,
+                        elements: total_scalars,
                         dims: dim,
                         precision,
                         is_resident,
                         dgpu_sleeping,
-                        flops_per_elem: 10.0,
+                        flops_per_elem: 2.0,
                     };
                     let (decision, traffic) = decide_optimus(&HW, &wl);
                     let decision_str = match decision {
@@ -303,6 +380,13 @@ impl McpServer {
         let refs: Vec<&ModuleIr> = modules.iter().collect();
         let map = emit_ai_map(&refs);
 
+        if let Some(parent) = Path::new(out_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    return json_error_obj(-32603, &format!("No se pudo crear directorio padre: {}", e));
+                }
+            }
+        }
         let tmp_path = format!("{}.tmp", out_path);
         if let Err(e) = fs::write(&tmp_path, &map) {
             return json_error_obj(-32603, &format!("No se pudo escribir .tmp: {}", e));
@@ -382,28 +466,196 @@ fn json_rpc_initialize_result() -> JsonValue {
 
 /// Construye el array de herramientas para `tools/list`.
 fn json_rpc_tools_list() -> JsonValue {
-    let tools = vec![
-        ("nex0_boot", "Reporta version, hardware, sondeo OpenCL y lee .nemo/MAP.sil."),
+    let tools: Vec<(&str, &str, JsonValue)> = vec![
+        (
+            "nex0_boot",
+            "Reporta version, hardware, sondeo OpenCL y lee .nemo/MAP.sil.",
+            JsonValue::Obj(vec![
+                ("type".to_string(), JsonValue::Str("object".to_string())),
+                (
+                    "properties".to_string(),
+                    JsonValue::Obj(vec![]),
+                ),
+                ("required".to_string(), JsonValue::Arr(vec![])),
+            ]),
+        ),
         (
             "nex0_patch_verify_bench",
             "Parche transaccional de un simbolo y verifica estatica.",
+            JsonValue::Obj(vec![
+                ("type".to_string(), JsonValue::Str("object".to_string())),
+                (
+                    "properties".to_string(),
+                    JsonValue::Obj(vec![
+                        (
+                            "path".to_string(),
+                            JsonValue::Obj(vec![(
+                                "type".to_string(),
+                                JsonValue::Str("string".to_string()),
+                            )]),
+                        ),
+                        (
+                            "symbol".to_string(),
+                            JsonValue::Obj(vec![(
+                                "type".to_string(),
+                                JsonValue::Str("string".to_string()),
+                            )]),
+                        ),
+                        (
+                            "replacement".to_string(),
+                            JsonValue::Obj(vec![(
+                                "type".to_string(),
+                                JsonValue::Str("string".to_string()),
+                            )]),
+                        ),
+                    ]),
+                ),
+                (
+                    "required".to_string(),
+                    JsonValue::Arr(vec![
+                        JsonValue::Str("path".to_string()),
+                        JsonValue::Str("symbol".to_string()),
+                        JsonValue::Str("replacement".to_string()),
+                    ]),
+                ),
+            ]),
         ),
-        ("nex0_emit_c23", "Parsea, verifica y emite codigo C23."),
+        (
+            "nex0_emit_c23",
+            "Parsea, verifica y emite codigo C23.",
+            JsonValue::Obj(vec![
+                ("type".to_string(), JsonValue::Str("object".to_string())),
+                (
+                    "properties".to_string(),
+                    JsonValue::Obj(vec![
+                        (
+                            "source".to_string(),
+                            JsonValue::Obj(vec![(
+                                "type".to_string(),
+                                JsonValue::Str("string".to_string()),
+                            )]),
+                        ),
+                        (
+                            "module_name".to_string(),
+                            JsonValue::Obj(vec![(
+                                "type".to_string(),
+                                JsonValue::Str("string".to_string()),
+                            )]),
+                        ),
+                        (
+                            "nostd".to_string(),
+                            JsonValue::Obj(vec![(
+                                "type".to_string(),
+                                JsonValue::Str("boolean".to_string()),
+                            )]),
+                        ),
+                    ]),
+                ),
+                (
+                    "required".to_string(),
+                    JsonValue::Arr(vec![JsonValue::Str("source".to_string())]),
+                ),
+            ]),
+        ),
         (
             "nex0_emit_opencl_and_abi",
             "Emite kernel OpenCL cosine, descriptor ABI y decision Optimus.",
+            JsonValue::Obj(vec![
+                ("type".to_string(), JsonValue::Str("object".to_string())),
+                (
+                    "properties".to_string(),
+                    JsonValue::Obj(vec![
+                        (
+                            "source".to_string(),
+                            JsonValue::Obj(vec![(
+                                "type".to_string(),
+                                JsonValue::Str("string".to_string()),
+                            )]),
+                        ),
+                        (
+                            "module_name".to_string(),
+                            JsonValue::Obj(vec![(
+                                "type".to_string(),
+                                JsonValue::Str("string".to_string()),
+                            )]),
+                        ),
+                        (
+                            "profile".to_string(),
+                            JsonValue::Obj(vec![(
+                                "type".to_string(),
+                                JsonValue::Str("string".to_string()),
+                            )]),
+                        ),
+                        (
+                            "elements".to_string(),
+                            JsonValue::Obj(vec![(
+                                "type".to_string(),
+                                JsonValue::Str("integer".to_string()),
+                            )]),
+                        ),
+                        (
+                            "dims".to_string(),
+                            JsonValue::Obj(vec![(
+                                "type".to_string(),
+                                JsonValue::Str("integer".to_string()),
+                            )]),
+                        ),
+                        (
+                            "is_resident".to_string(),
+                            JsonValue::Obj(vec![(
+                                "type".to_string(),
+                                JsonValue::Str("boolean".to_string()),
+                            )]),
+                        ),
+                        (
+                            "dgpu_sleeping".to_string(),
+                            JsonValue::Obj(vec![(
+                                "type".to_string(),
+                                JsonValue::Str("boolean".to_string()),
+                            )]),
+                        ),
+                    ]),
+                ),
+                (
+                    "required".to_string(),
+                    JsonValue::Arr(vec![JsonValue::Str("source".to_string())]),
+                ),
+            ]),
         ),
         (
             "nex0_refresh_ai_map",
             "Parsea *.nex en kernels_dir, emite AI map y escribe atomico.",
+            JsonValue::Obj(vec![
+                ("type".to_string(), JsonValue::Str("object".to_string())),
+                (
+                    "properties".to_string(),
+                    JsonValue::Obj(vec![
+                        (
+                            "kernels_dir".to_string(),
+                            JsonValue::Obj(vec![(
+                                "type".to_string(),
+                                JsonValue::Str("string".to_string()),
+                            )]),
+                        ),
+                        (
+                            "out_path".to_string(),
+                            JsonValue::Obj(vec![(
+                                "type".to_string(),
+                                JsonValue::Str("string".to_string()),
+                            )]),
+                        ),
+                    ]),
+                ),
+                ("required".to_string(), JsonValue::Arr(vec![])),
+            ]),
         ),
     ];
     let mut arr = Vec::new();
-    for (name, desc) in tools {
+    for (name, desc, input_schema) in tools {
         arr.push(JsonValue::Obj(vec![
             ("name".to_string(), JsonValue::Str(name.to_string())),
             ("description".to_string(), JsonValue::Str(desc.to_string())),
-            ("inputSchema".to_string(), JsonValue::Obj(vec![])),
+            ("inputSchema".to_string(), input_schema),
         ]));
     }
     JsonValue::Obj(vec![("tools".to_string(), JsonValue::Arr(arr))])
@@ -502,6 +754,18 @@ mod tests {
         let mut s = McpServer::new();
         assert!(s.handle_line(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"req-1"}}"#).is_none());
         assert!(s.handle_line(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"req-2"}}"#).is_none());
+        // Integer requestId also accepted.
+        assert!(s.handle_line(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":42}}"#).is_none());
+        assert!(s.handle_line(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":999}}"#).is_none());
+    }
+
+    #[test]
+    fn cancelled_integer_request_id_stored_as_string() {
+        let mut s = McpServer::new();
+        assert!(s
+            .handle_line(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":42}}"#)
+            .is_none());
+        assert!(s.cancelled_ids.contains("42"));
     }
 
     #[test]
@@ -518,13 +782,14 @@ mod tests {
             .unwrap();
         let text = content[0].get("text").and_then(|t| t.as_str()).unwrap();
         let text_v = parse_json(text).unwrap();
-        assert_eq!(text_v.get("version").and_then(|v| v.as_str()), Some("1.3.0"));
+        assert_eq!(text_v.get("version").and_then(|v| v.as_str()), Some("1.3.1"));
         assert_eq!(
             text_v.get("hardware").and_then(|v| v.as_str()),
             Some("TUF F15 i5-10300H + GTX 1650 (Turing)")
         );
         assert_eq!(result.get("isError").and_then(|v| v.as_bool()), Some(false));
-        assert!(result.get("elapsed_us").and_then(|v| v.as_i64()).is_some());
+        assert!(result.get("_meta").and_then(|m| m.get("elapsed_us").and_then(|v| v.as_i64())).is_some());
+        assert!(result.get("elapsed_us").is_none());
     }
 
     #[test]
@@ -577,5 +842,104 @@ mod tests {
             Some("IgpuShared")
         );
         assert_eq!(result.get("isError").and_then(|v| v.as_bool()), Some(false));
+    }
+
+    #[test]
+    fn tools_list_all_have_object_input_schema() {
+        let mut s = McpServer::new();
+        let list = s
+            .handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+            .unwrap();
+        let list_v = parse_json(&list).unwrap();
+        let tools = list_v
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(|v| match v {
+                JsonValue::Arr(a) => Some(a.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(tools.len(), 5);
+        for tool in &tools {
+            let schema = tool.get("inputSchema").unwrap();
+            assert_eq!(
+                schema.get("type").and_then(|v| v.as_str()),
+                Some("object"),
+                "tool {:?} inputSchema.type must be 'object'",
+                tool.get("name").and_then(|v| v.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn tools_call_result_has_meta_elapsed_us() {
+        let mut s = McpServer::new();
+        let resp = s
+            .handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nex0_boot","arguments":{}}}"#)
+            .unwrap();
+        let v = parse_json(&resp).unwrap();
+        let result = v.get("result").unwrap();
+        // _meta.elapsed_us exists.
+        assert!(
+            result.get("_meta").and_then(|m| m.get("elapsed_us").and_then(|v| v.as_i64())).is_some(),
+            "_meta.elapsed_us must be present"
+        );
+        // Top-level elapsed_us is removed.
+        assert!(result.get("elapsed_us").is_none(), "top-level elapsed_us must be absent");
+    }
+
+    #[test]
+    fn tools_call_negative_elements_and_unknown_tool_return_32602() {
+        let mut s = McpServer::new();
+        let src = "(mod m @nostd (export-fn foo @pure ((x val i64)) i64 (ret x)))";
+
+        // Negative elements -> root JSON-RPC error code -32602.
+        let resp = s
+            .handle_line(&format!(
+                r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"nex0_emit_opencl_and_abi","arguments":{{"source":"{}","module_name":"m","profile":"strict","elements":-5,"dims":256}}}}}}"#,
+                src
+            ))
+            .unwrap();
+        let v = parse_json(&resp).unwrap();
+        let error = v.get("error").unwrap();
+        assert_eq!(error.get("code").and_then(|c| c.as_i64()), Some(-32602));
+
+        // Unknown tool -> root JSON-RPC error code -32602.
+        let resp = s
+            .handle_line(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"nex0_inexistente","arguments":{}}}"#)
+            .unwrap();
+        let v = parse_json(&resp).unwrap();
+        let error = v.get("error").unwrap();
+        assert_eq!(error.get("code").and_then(|c| c.as_i64()), Some(-32602));
+    }
+
+    #[test]
+    fn call_nex0_emit_opencl_and_abi_balanced_traffic() {
+        let mut s = McpServer::new();
+        let src = "(mod m @nostd (export-fn cosine @pure ((a ref (buf f32)) (b ref (buf f32)) (out_result mut (buf f32)) (n val i64)) void (ret)))";
+        let resp = s
+            .handle_line(&format!(
+                r#"{{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{{"name":"nex0_emit_opencl_and_abi","arguments":{{"source":"{}","module_name":"m","profile":"balanced","elements":30000,"dims":768,"is_resident":true,"dgpu_sleeping":false}}}}}}"#,
+                src
+            ))
+            .unwrap();
+        let v = parse_json(&resp).unwrap();
+        let result = v.get("result").unwrap();
+        let content = result
+            .get("content")
+            .and_then(|c| match c { JsonValue::Arr(a) => Some(a.clone()), _ => None })
+            .unwrap();
+        let text = content[0].get("text").and_then(|t| t.as_str()).unwrap();
+        let text_v = parse_json(text).unwrap();
+        assert_eq!(text_v.get("ok").and_then(|v| v.as_bool()), Some(true));
+        // 30_000 * 768 = 23_040_000 scalars; f16 => 2 bytes/elem => 46_080_000 bytes_vram; saved_pct 50.
+        assert_eq!(
+            text_v.get("traffic_bytes_vram").and_then(|v| v.as_i64()),
+            Some(46_080_000)
+        );
+        assert_eq!(
+            text_v.get("traffic_saved_pct").and_then(|v| v.as_i64()),
+            Some(50)
+        );
     }
 }
