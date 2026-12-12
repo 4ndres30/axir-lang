@@ -1,3 +1,4 @@
+STATUS|state=ARCHIVED|read_only=true|date=2026-12-12|superseded_by=4ndres30/silicio-hub,4ndres30/nex-gpu-silicon,4ndres30/nemo-gate|action=DO_NOT_EDIT_OR_DISPATCH
 #AXIR-MAP v1
 M biblioteca_vector_rrf  [@nostd] uses: inv:1
 F buscar_coseno_filtrado par  [@export] [L9:L38] (corpus:buf(f32),query:buf(f32),area_doc:buf(i32),nivel_doc:buf(i32),out_scores:buf(f32),n_docs:i64,dim:i64,area_filtro:i32,nivel_max:i32)->i64 deps: hash:0000b0e0
